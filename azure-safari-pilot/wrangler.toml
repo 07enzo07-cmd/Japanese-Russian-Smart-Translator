@@ -1,0 +1,8 @@
+name = "jrt-azure-pilot"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+[[ratelimits]]
+name = "REQUEST_LIMITER"
+namespace_id = "1902"
+simple = { limit = 20, period = 60 }

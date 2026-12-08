@@ -1,0 +1,9 @@
+.DS_Store
+*.bak*
+backup-before-*/
+Кандидат-1.9.0-не-проверен-в-Safari/
+azure-safari-pilot/quality-test/results-*/
+Замер-iPhone.json
+ПРОМПТ-ДЛЯ-ДРУГОЙ-НЕЙРОСЕТИ.md
+ПЕРЕДАЧА-ПРОЕКТА-2.0.1.md
+node_modules/

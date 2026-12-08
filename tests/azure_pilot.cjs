@@ -1,0 +1,969 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const store = new Map();
+let request;
+global.GM = {
+  getValue: async (key, fallback) => structuredClone(store.get(key) ?? fallback),
+  setValue: async (key, value) => { store.set(key, structuredClone(value)); },
+  xmlHttpRequest: options => request(options),
+};
+const j = require(path.resolve(__dirname, '../azure-safari-pilot/Azure-Pilot.user.js'));
+const { RequestQueue: queue, TranslationCache: cache, GeminiClient: gemini } = j;
+const origRendererRender = j.Renderer.render.bind(j.Renderer);
+const origGetTranslationQueue = j.VisibilityScheduler.getTranslationQueue.bind(j.VisibilityScheduler);
+
+async function run() {
+  const collector = j.SegmentCollector;
+  assert.equal(collector.isCountdown('次回更新予定日まで残り約10日0時間7分8秒'), true);
+  assert.equal(collector.isCountdown('駅まで徒歩8分'), false);
+  assert.equal(collector.isCountdown('サービス紹介動画は30秒です。'), false);
+  const attrs = new Map();
+  const counter = { closest: () => null, querySelectorAll: () => [],
+    hasAttribute: key => attrs.has(key), setAttribute: (key, value) => attrs.set(key, value) };
+  assert.equal(collector.observeLiveChange(counter, '残り10件', '残り9件', 1000), false);
+  assert.equal(collector.observeLiveChange(counter, '残り9件', '残り8件', 2000), true);
+  assert.equal(counter.hasAttribute('data-jrt-live'), true);
+  const cell = { closest: () => ({ getBoundingClientRect: () => ({ width: 75 }) }) };
+  assert.equal(j.LayoutSafety.compactTableLabel(cell, '交通'), 'Проезд');
+  assert.equal(j.LayoutSafety.compactTableLabel(cell, '東京都'), '');
+  assert.equal(j.Glossary.reviewed('媒介', 'table-cell'), 'Через посредника');
+  assert.equal(j.Glossary.reviewed('お部屋の近隣に駐車場があるか 聞いてみる', 'button'), 'Узнать о парковке рядом');
+  assert.equal(j.Renderer._normalizeRussianProse('К\u2009в\u2009а\u2009р\u2009т\u2009и\u2009р\u2009а рядом'), 'Квартира рядом');
+  assert.equal(j.Renderer._normalizeRussianProse('Дом в Ниси-Касаи и 10 000 иен'), 'Дом в Ниси-Касаи и 10 000 иен');
+  const now = Date.UTC(2026, 10, 28);
+  assert.equal((await queue._reserveRefinement(5000, now)).dayCalls, 1);
+  assert.equal((await queue._reserveRefinement(5000, now + 100)).wait, 4900);
+  for (let i = 1; i < 120; i++) assert.ok((await queue._reserveRefinement(5000, now + i * 60000)).dayCalls);
+  const stop = await queue._reserveRefinement(5000, now + 120 * 60000);
+  assert.equal(stop.field, 'dayTokens');
+  assert.equal(stop.reset, now + 86400000);
+  assert.equal(store.get(queue.AUTO_USAGE_KEY).dayCalls, 120);
+  assert.equal((await queue._reserveRefinement(5000, now + 86400000)).dayCalls, 1);
+  assert.equal((await queue._acquireCrossTabLease('tab1', now, 10000, true)).acquired, true);
+  assert.equal((await queue._acquireCrossTabLease('tab2', now + 500, 10000, true)).acquired, false);
+  await queue._releaseCrossTabLease('tab1');
+  store.delete(queue.AUTO_USAGE_KEY);
+  const resp = gemini._parseResponse({
+    status: 429, responseHeaders: 'Retry-After: 45',
+    responseText: JSON.stringify({ error: { message: 'Quota per month' } })
+  }, []);
+  assert.equal(resp.retryAfter, 45);
+  assert.equal(resp.monthlyQuotaExhausted, true);
+  assert.equal(queue._canRememberRefinement('礼金が必須です', { translation: 'Залог предусмотрен' }), false);
+  assert.equal(queue._canRememberRefinement('礼金が必須です', { translation: 'Обязателен невозвратный взнос' }), true);
+  assert.equal(queue._canRememberRefinement('家賃6万円', { translation: '70000 иен', numericWarn: true }), false);
+  assert.equal(queue.canResolveInstantly({sourceText: '６．５万円（管理費：３，０００円）'}).translation,
+    'Аренда — 65 000 иен. Обслуживание — 3 000 иен');
+  assert.equal(j.Glossary.formatRentWithFee('家賃 6.5万円 管理費 3,000円'),
+    'Аренда — 65 000 иен. Обслуживание — 3 000 иен');
+  assert.equal(j.Glossary.formatRentWithFee('6.5万円 3,000円'), null);
+  assert.equal(j.Glossary.formatRentWithFee('6.5万円(管理費込み)'), null);
+  assert.equal(j.Glossary.formatRentWithFee('6.5万円(管理費3,000円から)'), null);
+  assert.equal(queue._canRememberRefinement('64,000円と3,000円', {translation: '64 000 иен и 3 000 иен'}), true);
+  assert.equal(queue._canRememberRefinement('64,000円と3,000円', {translation: '64 020 иен и 3 000 иен'}), false);
+  assert.equal(queue._canRememberRefinement('3,000円と3,000円', {translation: '3 000 иен'}), false);
+  assert.equal(queue._canRememberRefinement('65,000円', {translation: '65 тыс. иен'}), true);
+  assert.equal(queue._canRememberRefinement('65,000円', {translation: '−65 000 иен'}), false);
+  assert.equal(queue._canRememberRefinement('0円', {translation: '1 иена'}), false);
+
+
+  request = options => options.onload({ status: 403, responseText: '{"error":{"code":403001}}' });
+  assert.equal((await j.FastNMTClient.translateBatch([{ sourceText: '家賃' }], 'fixture')).blocked, true);
+  request = options => options.onerror();
+  await assert.rejects(j.FastNMTClient.translateBatch([{ sourceText: '家賃' }], 'fixture'), /Ошибка сети/);
+
+  global.document = { hidden: false, title: '賃貸住宅' };
+  global.window = { innerHeight: 800, innerWidth: 900 };
+  global.location = {hostname: 'fixture.example', pathname: '/property/1'};
+  const calc = { id: 'cost', querySelector: () => ({ textContent: '初期費用' }) };
+  const navigation = { id: 'header', querySelector: () => null };
+  const housingInfo = { id: 'description', querySelector: () => null };
+  function makeSegment(id, text, block, role = 'text') {
+    const element = { isConnected: true, tagName: 'P', closest: selector =>
+        selector.startsWith('fieldset') ? block : null,
+      textContent: text,
+      getBoundingClientRect: () => ({top: 100, bottom: 150, left: 20, right: 320, width: 300, height: 50}) };
+    return { id, role, sourceText: text, element, state: 'discovered', priority: 'visible' };
+  }
+  const localRent = makeSegment('local-rent', '6.5万円(管理費3,000円)', calc);
+  const nav = makeSegment('nav', '会社案内', navigation, 'navigation');
+  const total = makeSegment('t', '合計335,000円', calc);
+  const headers = new Map();
+  const table = {};
+  const rentCell = {
+    tagName: 'TD', textContent: total.sourceText,
+    closest: selector => selector === 'table' ? table : null,
+    getAttribute: name => name === 'headers' ? 'rent-header' : null,
+    ownerDocument: { getElementById: id => headers.get(id) },
+  };
+  const label = {
+    tagName: 'TH', textContent: '家賃',
+    closest: selector => selector === 'table' ? table : null,
+  };
+  headers.set('rent-header', label);
+  const originalClosest = total.element.closest;
+  total.element.closest = selector => selector === 'td,th' ? rentCell : originalClosest(selector);
+  const parkingButton = makeSegment('parking', '近隣の駐車場を確認する', calc, 'button');
+  parkingButton.element.closest = selector => selector === 'td,th' ? rentCell :
+    selector.startsWith('button') ? parkingButton.element : calc;
+  rentCell.textContent = 'なし';
+  label.textContent = '駐車場';
+  assert.deepEqual(queue._refinementContext(parkingButton), {
+    heading: '初期費用', labels: ['駐車場'], fieldValue: 'なし',
+  });
+  rentCell.textContent = total.sourceText;
+  label.textContent = '家賃';
+  const option = makeSegment('option', '指定なし', calc, 'option');
+  const selectLabel = { textContent: '賃料の上限' };
+  option.element.closest = selector => selector === 'select' ? { labels: [selectLabel] } :
+    selector.startsWith('fieldset') ? calc : null;
+  assert.deepEqual(queue._refinementContext(option), {
+    heading: '初期費用', controlLabels: ['賃料の上限'],
+  });
+  const fee = makeSegment('fee', '仲介手数料を含みます', calc);
+  const changed = makeSegment('changed', '清掃費用15,000円', calc);
+  const nearby = makeSegment('nearby', '近隣の施設へ', housingInfo);
+  const heading = makeSegment('heading', '周辺の施設', housingInfo, 'heading');
+  j.State.active = true;
+  j.State.settings = { model: 'gemini-test', apiKey: 'fixture', autoGeminiRefinement: true };
+  for (const seg of [nav, total, fee, changed, nearby, heading, localRent]) j.SegmentCollector.segments.set(seg.id, seg);
+  assert.equal(queue.canResolveInstantly({...nav,sourceText:'借りたい方 はこちら',element:{closest:()=>({})}}).translation,'Снять жильё');
+  cache.set('内見予約・入居申込', 'gemini-test', 'Просмотр заявки', 'heading', 'nmt');
+  assert.equal(queue.canResolveInstantly({...nav, role:'heading', sourceText:'内見予約・入居申込'}).translation,
+    'Запись на просмотр и заявка на аренду');
+  assert.equal(j.Glossary.reviewed('要確認 ３件（合計に含まない）'), 'Требуют уточнения (3). В итог не включены.');
+  const rendered = [];
+  j.Renderer.render = item => { rendered.push(item.id); };
+  j.VisibilityScheduler.getTranslationQueue = () => [localRent, nav, total, fee, changed, nearby];
+  j.FastNMTClient.translateBatch = () => new Promise(() => {});
+  let reply;
+  let calls = 0;
+  gemini.translate = async (inputs, settings, meta) => {
+    calls++;
+    assert.equal(meta.singleRequest, true);
+    assert.equal(meta.contextual, true);
+    assert.deepEqual(inputs.map(input => input.id), calls === 1
+      ? ['t', 'fee', 'changed', 'heading']
+      : ['changed', 'heading']);
+    const payload = gemini.buildPayload(inputs, settings, {contextual: true});
+    assert.match(payload.systemInstruction.parts[0].text, /разным разделам/);
+    const items = JSON.parse(payload.contents[0].parts[0].text).items;
+    assert.equal(items[0].context, '初期費用');
+    if (calls === 1) {
+      assert.deepEqual(items[0].field, { labels: ['家賃'] });
+      const groq = gemini.buildGroqPayload(inputs, 'groq:test', { contextual: true });
+      assert.deepEqual(JSON.parse(groq.messages[1].content).items[0].field, items[0].field);
+    }
+    assert.notEqual(items[0].group, items.at(-1).group);
+    return new Promise(resolve => { reply = resolve; });
+  };
+  assert.ok(queue._refinementPriority({sourceText:'駅から近く安心です。'.repeat(8)}) > queue._refinementPriority(total));
+  // Safari can briefly report a focused page as hidden after reloading.
+  global.document.hidden = true;
+  global.document.hasFocus = () => true;
+  queue.process();
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  assert.equal(calls, 1, 'Gemini starts in the focused Safari page before Azure completes');
+  global.document.hidden = false;
+  delete global.document.hasFocus;
+  assert.equal(localRent.resolvedVia, 'glossary', 'rent was rendered through the normal entry point without a model call');
+  assert.deepEqual(rendered.splice(0), ['local-rent']);
+  const response = { success: true, usage: { totalTokens: 386 }, items: [
+    { id: 't', translation: 'Итого 335 000 иен' },
+    { id: 'fee', translation: 'Включена комиссия агентства' },
+    { id: 'changed', translation: 'Уборка — 15 000 иен' }
+  ] };
+  changed.element.textContent = '清掃費用25,000円';
+  reply(response);
+  await new Promise(resolve => setImmediate(resolve));
+  clearTimeout(queue._refineTimer);
+  queue._refineTimer = null;
+  assert.deepEqual(rendered, ['t', 'fee'], 'unchanged fragments from the same response render');
+  assert.equal(changed.translation, undefined);
+  assert.equal(heading.refinementRetry.count, 1);
+  changed.element.textContent = changed.sourceText;
+  store.delete(queue.AUTO_USAGE_KEY);
+  queue.scheduleVisibleRefinement();
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  assert.equal(calls, 2);
+  reply({success: true, usage: response.usage, items: [
+    {id: 'changed', translation: 'Уборка — 14 999 иен'},
+    {id: 't', translation: 'Лишний ответ за пределами запроса'},
+  ]});
+  await new Promise(resolve => setImmediate(resolve));
+  clearTimeout(queue._refineTimer);
+  queue._refineTimer = null;
+  assert.deepEqual(rendered, ['t', 'fee']);
+  assert.equal(heading.refinementRetry.count, 2);
+  assert.equal(changed.refinementRetry.count, 1);
+  assert.equal(store.get(queue.AUTO_USAGE_KEY).dayTokens, 386);
+  assert.equal(queue.canResolveInstantly(total).via, 'cache-context');
+  assert.equal(cache.get(total.sourceText, 'gemini-test'), null);
+  cache.set(total.sourceText, 'gemini-test', 'Черновик Azure', total.role, 'nmt');
+  location.search = '?unit=other';
+  assert.equal(queue.canResolveInstantly(total).via, 'cache-nmt');
+  location.search = '';
+  assert.equal(queue.canResolveInstantly(total).via, 'cache-context');
+  j.State.settings.model = 'groq:other-model';
+  assert.equal(queue._cachedRefinement(total, j.State.settings.model), null);
+  j.State.settings.model = 'gemini-test';
+  label.textContent = '礼金';
+  assert.equal(queue._cachedRefinement(total, 'gemini-test'), null, 'different field must miss the contextual cache');
+  label.textContent = '家賃';
+  await cache._persist();
+  cache._cache = new Map();
+  await cache.mergeFromStorage();
+  assert.equal(queue.canResolveInstantly(total).translation, 'Итого 335 000 иен');
+  location.pathname = '/property/2';
+  assert.equal(queue.canResolveInstantly(total).via, 'cache-nmt', 'context cannot leak to a different property');
+  location.pathname = '/property/1';
+  await cache.forget(total.sourceText, 'gemini-test', total.role, total.refinementScope);
+  cache._cache = new Map();
+  await cache.mergeFromStorage();
+  assert.equal(queue.canResolveInstantly(total).via, 'cache-nmt');
+  const repeated = makeSegment('repeated',
+    '当物件はオンラインまたはお近くの店舗でご相談お申込を承ります室内見学承ります・お客様のご都合に合わせてオンラインまたはお近くの店舗でご提案可・初期費用分割払い可・クレジットカード利用可・引越業者割引・初期費用のお見積や入居日のご相談もお気軽にお問合せください',
+    housingInfo);
+  const natural = 'Обсудите квартиру онлайн или в ближайшем офисе. Организуем просмотр. Первоначальные расходы можно оплатить в рассрочку или картой. Есть скидка на переезд. Уточните стоимость и дату заселения.';
+  j.SegmentCollector.segments.clear();
+  j.SegmentCollector.segments.set(repeated.id, repeated);
+  store.delete(queue.AUTO_USAGE_KEY);
+  gemini.translate = async inputs => {
+    calls++;
+    assert.deepEqual(inputs.map(input => input.id), ['repeated']);
+    return { success: true, items: [{ id: 'repeated', translation: natural }] };
+  };
+  queue.scheduleVisibleRefinement();
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  clearTimeout(queue._refineTimer);
+  queue._refineTimer = null;
+  assert.equal(calls, 3);
+  assert.equal(repeated.translation, natural);
+  cache._cache = new Map();
+  await cache.mergeFromStorage();
+  location.pathname = '/property/3';
+  assert.equal(queue.canResolveInstantly(repeated).translation, natural);
+  repeated.state = 'translated';
+  repeated.resolvedVia = 'nmt-fast';
+  repeated.translation = 'Черновик Azure';
+  repeated.autoRefined = false;
+  queue.scheduleVisibleRefinement();
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  clearTimeout(queue._refineTimer);
+  assert.equal(repeated.translation, natural);
+  assert.equal(repeated.resolvedVia, 'cache-context');
+  assert.equal(calls, 3, 'same paragraph on another page spends no Gemini request');
+  assert.equal(queue.canResolveInstantly({...repeated, sourceText: repeated.sourceText + '。'}), null);
+  location.hostname = 'another.example';
+  assert.equal(queue.canResolveInstantly(repeated), null);
+  assert.equal(queue._refinementDailyPause('gemini', Date.UTC(2026, 10, 28, 7, 30)), 1800000);
+  location.hostname = 'fixture.example';
+  const recovery = makeSegment('recovery', '契約条件は事前にご確認ください。', calc);
+  j.SegmentCollector.segments.clear();
+  j.SegmentCollector.segments.set(recovery.id, recovery);
+  await j.Settings.setGroqApiKey('gsk_fixture');
+  assert.equal(await j.Settings.getGroqApiKey(), 'gsk_fixture');
+  queue._refineTimer = null;
+  store.delete(queue.AUTO_USAGE_KEY);
+  const routes = [];
+  gemini.translate = async (inputs, settings, meta) => {
+    routes.push(settings.model);
+    if (routes.length === 1) return { success: false, statusCode: 429, retryAfter: 45 };
+    if (routes.length === 2) {
+      const payload = gemini.buildGroqPayload(inputs, settings.model, meta);
+      assert.equal(JSON.parse(payload.messages[1].content).items[0].context, '初期費用');
+    }
+    return { success: true, items: [{ id: inputs[0].id, translation: 'Уточните условия заранее.' }] };
+  };
+  queue.scheduleVisibleRefinement();
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  clearTimeout(queue._refineTimer);
+  queue._refineTimer = null;
+  assert.deepEqual(routes, ['gemini-test', 'groq:qwen/qwen3.8-27b']);
+  assert.equal(recovery.refinementProvider, 'groq');
+  assert.equal(queue.canResolveInstantly(recovery).provider, 'groq');
+  assert.equal(store.get(queue.AUTO_USAGE_KEY).blocked, true);
+  const usage = store.get(queue.AUTO_USAGE_KEY);
+  store.set(queue.AUTO_USAGE_KEY, { ...usage, resumeAt: Date.now() - 1 });
+  const fresh = makeSegment('fresh', '契約条件についてご相談ください。', calc);
+  j.SegmentCollector.segments.set(fresh.id, fresh);
+  queue.scheduleVisibleRefinement();
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  clearTimeout(queue._refineTimer);
+  assert.equal(routes[2], 'gemini-test');
+  assert.equal(fresh.refinementProvider, 'gemini');
+  assert.equal(heading.refinementRetry.count, 2);
+  location.pathname = '/property/1';
+  const samples = [
+    [fresh, 'gemini-auto'], [localRent, 'glossary'], [changed, 'nmt-fast'],
+    [nearby, 'cache'], [heading, ''],
+  ];
+  j.SegmentCollector.segments.clear();
+  for (const [seg, via] of samples) {
+    seg.resolvedVia = via;
+    seg.translation = via ? 'Перевод' : '';
+    seg.element.getAttribute = key => key === 'data-jrt-state' && via ? 'translated' : null;
+    j.SegmentCollector.segments.set(seg.id, seg);
+  }
+  const hidden = makeSegment('offscreen', '非表示', calc);
+  hidden.element.getBoundingClientRect = () => ({ width: 300, height: 100, top: 900, bottom: 1000 });
+  j.SegmentCollector.segments.set(hidden.id, hidden);
+  const paragraph = {textContent: ''};
+  j.UI._panelEl = {querySelector: selector => selector === '#jrt-visible-status' ? paragraph : null};
+  j.UI._isOpen = true;
+  assert.deepEqual(queue.visibleTranslationStatus(), {
+    layoutFallback: 0, context: 1, glossary: 1, azure: 1, other: 1, pending: 1, failedRefinements: 1,
+  });
+  j.UI.updateContextStatus();
+  assert.match(paragraph.textContent, /с контекстом — 1.*черновик Azure — 1.*Уточнение не удалось для 1/);
+  j.UI._panelEl = null;
+
+  const moving = makeSegment('azure-mutation', '家賃についての古い説明です。', calc);
+  j.SegmentCollector.segments.clear();
+  j.SegmentCollector.segments.set(moving.id, moving);
+  j.VisibilityScheduler.getTranslationQueue = () => [moving];
+  j.State.settings.autoGeminiRefinement = false;
+  queue._azureBusy = false;
+  j.FastNMTClient.translateBatch = async items => {
+    assert.equal(items[0].sourceText, '家賃についての古い説明です。');
+    moving.element.textContent = moving.sourceText = '家賃についての新しい説明です。';
+    return { values: ['Старый перевод'] };
+  };
+  await queue.process();
+  j.State.active = false;
+  assert.equal(moving.translation, undefined, 'late Azure cannot write a translation for changed source');
+
+  await runV210Tests();
+  console.log('PASS — budget, exact facts, viewport status, stale response, draft priority, contextual reload and v2.1.0 suite');
+}
+
+async function runV210Tests() {
+  // Restore real Renderer.render for DOM fitting tests
+  j.Renderer.render = origRendererRender;
+  j.VisibilityScheduler.getTranslationQueue = origGetTranslationQueue;
+
+  // --- Stage 3: PageProfileDetector & Glossary cleanup ---
+  j.PageProfileDetector.reset();
+  assert.equal(j.PageProfileDetector.detect({
+    title: '中古MacBook 商品一覧',
+    body: { textContent: 'カート 税込 在庫あり 中古品 美品 ランク 付属品 価格' }
+  }, true), 'ecommerce');
+  j.State.pageProfile = 'ecommerce';
+  assert.equal(j.Glossary.lookup('224件'), '224 шт.');
+  assert.equal(j.Glossary.lookup('総合'), null);
+  assert.equal(j.Glossary.lookup('予約'), null);
+  assert.equal(j.Glossary.lookup('円', { compact: true }), '¥');
+  assert.equal(j.Glossary.lookup('クリア'), 'Сброс');
+
+  const ecPayload = gemini.buildPayload([{ id: 'u1', sourceText: '表示', role: 'button' }], { model: 'gemini-test' }, { contextual: true });
+  assert.match(ecPayload.systemInstruction.parts[0].text, /интернет-магазин/);
+  assert.doesNotMatch(ecPayload.systemInstruction.parts[0].text, /敷金 — возвратный/);
+
+  j.PageProfileDetector.reset();
+  assert.equal(j.PageProfileDetector.detect({
+    title: '東京の賃貸マンション',
+    body: { textContent: '家賃 6.5万円 敷金 礼金 間取り 専有面積 築年' }
+  }, true), 'real_estate');
+  j.State.pageProfile = 'real_estate';
+  assert.equal(j.Glossary.lookup('224件'), '224 объ.');
+
+  // --- Stage 1: LayoutSafety inline-span, ellipsis, and Progressive Fitting Cascade ---
+  const prevWin = global.window;
+  const prevDoc = global.document;
+  globalThis.__JRT_TEST_LAYOUT = true;
+
+  function makeMockEl(tag, opts = {}) {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      children: opts.children || [],
+      childNodes: opts.childNodes || [],
+      parentElement: opts.parent || null,
+      style: { setProperty() {}, ...(opts.style || {}) },
+      _rect: opts.rect || { width: 100, height: 24, top: 10, bottom: 34, right: 110 },
+      _scrollWidth: opts.scrollWidth ?? null,
+      _clientWidth: opts.clientWidth ?? null,
+      _scrollHeight: opts.scrollHeight ?? null,
+      _clientHeight: opts.clientHeight ?? null,
+      _computed: {
+        display: opts.display || (tag === 'span' ? 'inline' : 'block'),
+        position: opts.position || 'static',
+        lineHeight: opts.lineHeight || '20px',
+        fontSize: opts.fontSize || '14px',
+        overflowX: opts.overflowX || 'visible',
+        overflowY: opts.overflowY || 'visible',
+        textOverflow: opts.textOverflow || 'clip',
+        whiteSpace: opts.whiteSpace || 'normal',
+        maxWidth: opts.maxWidth || 'none',
+        webkitLineClamp: opts.webkitLineClamp || 'none',
+        visibility: 'visible',
+      },
+      get scrollWidth() { return this._scrollWidth ?? this._rect.width; },
+      get clientWidth() { return this._clientWidth ?? this._rect.width; },
+      get scrollHeight() { return this._scrollHeight ?? this._rect.height; },
+      get clientHeight() { return this._clientHeight ?? this._rect.height; },
+      getBoundingClientRect() {
+        if (typeof opts.dynamicRect === 'function') return opts.dynamicRect(el);
+        return el._rect;
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      matches(sel) {
+        if (sel.includes(el.tagName.toLowerCase()) || sel.includes(el.tagName)) return true;
+        return Boolean(opts.matchesFn?.(sel));
+      },
+      closest(sel) {
+        for (let cur = el; cur; cur = cur.parentElement) {
+          if (cur.matches?.(sel)) return cur;
+        }
+        return null;
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      ownerDocument: null,
+    };
+    el.ownerDocument = { body: { nodeType: 1, tagName: 'BODY' }, createElement: () => makeMockEl('span') };
+    return el;
+  }
+
+  global.window = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    getComputedStyle: el => el._computed || {
+      display: 'block', position: 'static', lineHeight: '20px', fontSize: '14px',
+      overflowX: 'visible', overflowY: 'visible', textOverflow: 'clip', whiteSpace: 'normal', maxWidth: 'none',
+    },
+  };
+
+  // 1a. Inline <span> inside wide <button> must NOT layout-fallback when <span> grows from 29px to 68px
+  const wideBtn = makeMockEl('button', {
+    display: 'inline-flex',
+    rect: { width: 180, height: 36, top: 100, bottom: 136, right: 200 },
+  });
+  let spanTranslated = false;
+  const innerSpan = makeMockEl('span', {
+    display: 'inline',
+    parent: wideBtn,
+    dynamicRect: () => spanTranslated
+      ? { width: 68, height: 20, top: 108, bottom: 128, right: 140 }
+      : { width: 29, height: 20, top: 108, bottom: 128, right: 100 },
+  });
+  const spanBoxes = j.LayoutSafety.measureConstraints(innerSpan, false, false);
+  spanTranslated = true;
+  assert.equal(j.LayoutSafety.exceedsConstraints(spanBoxes), null, 'inline span inside wide button should not trigger false narrow width overflow');
+
+  // 1b. Ellipsis container must NOT rollback
+  const ellipsisBox = makeMockEl('div', {
+    display: 'block',
+    overflowX: 'hidden',
+    textOverflow: 'ellipsis',
+    rect: { width: 150, height: 20, top: 10, bottom: 30, right: 160 },
+    scrollWidth: 260,
+    clientWidth: 150,
+  });
+  const elBoxes = j.LayoutSafety.measureConstraints(ellipsisBox, false, false);
+  assert.equal(j.LayoutSafety.exceedsConstraints(elBoxes), null, 'intentional text-overflow: ellipsis must not be treated as layout error');
+
+  // 1c. Progressive Fitting Cascade: "52 800 иен" overflows 65px slot, "52 800 ¥" fits -> fitStrategy === 'compact-yen'
+  j.State.settings = { ...j.DEFAULT_SETTINGS, displayMode: 'translation' };
+  const priceTextNode = { nodeType: 3, nodeValue: '52,800円', parentElement: null };
+  const priceEl = makeMockEl('div', {
+    display: 'inline-block',
+    whiteSpace: 'nowrap',
+    childNodes: [priceTextNode],
+    dynamicRect: el => {
+      const txt = priceTextNode.nodeValue || '';
+      const fitsCompact = txt.includes('¥') && el.getAttribute('data-jrt-fit') === 'wrap';
+      return fitsCompact
+        ? { width: 64, height: 20, top: 10, bottom: 30, right: 74 }
+        : { width: txt.includes('иен') ? 96 : 64, height: 20, top: 10, bottom: 30, right: txt.includes('иен') ? 106 : 74 };
+    },
+  });
+  priceTextNode.parentElement = priceEl;
+  const priceSeg = { id: 'p1', sourceText: '52,800円', translation: '52 800 иен', element: priceEl, role: 'price-label', state: 'translated' };
+  j.Renderer.render(priceSeg);
+  assert.equal(priceSeg.renderMode, 'replace');
+  assert.equal(priceSeg.fitStrategy, 'compact-yen');
+  assert.equal(priceTextNode.nodeValue, '52 800 ¥');
+  assert.equal(priceEl.hasAttribute('data-jrt-layout-fallback'), false);
+
+  // 1d. Progressive Fitting Cascade: tight nav button fits at shrink-1
+  const navTextNode = { nodeType: 3, nodeValue: 'お問合せ', parentElement: null };
+  const navBtn = makeMockEl('button', {
+    display: 'flex',
+    childNodes: [navTextNode],
+    dynamicRect: el => {
+      const fit = el.getAttribute('data-jrt-fit') || '';
+      const isOrig = navTextNode.nodeValue === 'お問合せ';
+      if (isOrig || fit.includes('shrink-1')) {
+        return { width: 60, height: 28, top: 10, bottom: 38, right: 70 };
+      }
+      return { width: 60, height: 75, top: 10, bottom: 85, right: 70 };
+    },
+  });
+  navTextNode.parentElement = navBtn;
+  const navSeg = { id: 'n1', sourceText: 'お問合せ', translation: 'Связаться с нами', element: navBtn, role: 'button', state: 'translated' };
+  j.Renderer.render(navSeg);
+  assert.equal(navSeg.renderMode, 'replace');
+  assert.equal(navSeg.fitStrategy, 'shrink-1');
+  assert.equal(navBtn.getAttribute('data-jrt-fit'), 'wrap shrink-1');
+  assert.equal(navBtn.hasAttribute('data-jrt-layout-fallback'), false);
+
+  // 1e. Progressive Fitting Cascade: clamp-2 saves vertically overflowing card heading even if scrollHeight > clientHeight
+  const clampTextNode = { nodeType: 3, nodeValue: 'とても長い見出しテキストです', parentElement: null };
+  const clampEl = makeMockEl('div', {
+    display: 'block',
+    overflowY: 'hidden',
+    childNodes: [clampTextNode],
+    dynamicRect: el => {
+      const fit = el.getAttribute('data-jrt-fit') || '';
+      if (clampTextNode.nodeValue.toLowerCase().includes('очень') && !fit.includes('clamp-2')) {
+        return { width: 120, height: 60, top: 10, bottom: 70, right: 130 };
+      }
+      return { width: 120, height: 36, top: 10, bottom: 46, right: 130 };
+    },
+  });
+  Object.defineProperty(clampEl, 'scrollHeight', { get: () => (clampTextNode.nodeValue.toLowerCase().includes('очень') ? 68 : 36) });
+  Object.defineProperty(clampEl, 'clientHeight', { get: () => 36 });
+  clampTextNode.parentElement = clampEl;
+  const clampSeg = { id: 'cl1', sourceText: 'とても長い見出しテキストです', translation: 'Очень длинный заголовок карточки товара в несколько строк', element: clampEl, role: 'text', state: 'translated' };
+  j.Renderer.render(clampSeg);
+  assert.equal(clampSeg.renderMode, 'replace');
+  assert.equal(clampSeg.fitStrategy, 'clamp-2');
+  assert.equal(clampEl.hasAttribute('data-jrt-layout-fallback'), false);
+
+  delete globalThis.__JRT_TEST_LAYOUT;
+  global.window = prevWin;
+  global.document = prevDoc;
+
+  // --- Stage 2: detectRole for nested spans & deduplication in scheduleVisibleRefinement ---
+  const btnParent = { tagName: 'BUTTON', matches: () => true, closest: s => s.includes('button') ? btnParent : null };
+  const nestedSpan = { tagName: 'SPAN', className: '', closest: s => s.includes('button') ? btnParent : null };
+  assert.equal(j.SegmentCollector.detectRole(nestedSpan), 'button');
+
+  assert.ok(queue._refinementPriority({ sourceText: '美品中古', role: 'label', resolvedVia: 'nmt-fast', element: { closest: () => null } }) > 0);
+
+  // Deduplication of 10 identical badges in scheduleVisibleRefinement
+  j.State.active = true;
+  j.State.settings = { model: 'gemini-test', apiKey: 'fixture', autoGeminiRefinement: true };
+  j.SegmentCollector.segments.clear();
+  store.delete(queue.AUTO_USAGE_KEY);
+  queue._refineTimer = null;
+  queue._refineBusy = false;
+  queue.stats.totalTokens = 0;
+
+  const badgeSegs = [];
+  for (let i = 0; i < 10; i++) {
+    const el = {
+      isConnected: true, tagName: 'DIV', textContent: '中古Cランク',
+      closest: () => null,
+      getBoundingClientRect: () => ({ top: 100 + i * 20, bottom: 120 + i * 20, left: 10, right: 90, width: 80, height: 20 }),
+    };
+    const seg = { id: 'b' + i, role: 'text', sourceText: '中古Cランク', resolvedVia: 'nmt-fast', translation: 'Б/у С', element: el, state: 'translated', priority: 'visible' };
+    j.SegmentCollector.segments.set(seg.id, seg);
+    badgeSegs.push(seg);
+  }
+  const prevRenderFn = j.Renderer.render;
+  j.Renderer.render = () => {};
+  let dedupCalls = 0;
+  gemini.translate = async inputs => {
+    dedupCalls++;
+    assert.equal(inputs.length, 1, '10 identical badges must deduplicate into 1 API item');
+    return { success: true, usage: { totalTokens: 120 }, items: [{ id: inputs[0].id, translation: 'Б/у (класс C)' }] };
+  };
+  queue.scheduleVisibleRefinement(10);
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  clearTimeout(queue._refineTimer);
+  queue._refineTimer = null;
+  assert.equal(dedupCalls, 1);
+  assert.ok(badgeSegs.every(s => s.translation === 'Б/у (класс C)' && s.resolvedVia === 'gemini-auto'), 'all 10 deduplicated badges receive refined translation');
+  assert.equal(queue.stats.totalTokens, 120, 'refinement tokens must be counted in stats.totalTokens');
+
+  // --- Stage 4: UI scope survives filter search changes; Azure deduplicates across roles ---
+  location.hostname = 'shop.example';
+  location.pathname = '/items';
+  location.search = '?min=50000';
+  const filterScope1 = queue._refinementScope({
+    id: 'f1', role: 'label', sourceText: '美品中古',
+    element: { closest: s => s.includes('form') ? {} : null },
+  });
+  location.search = '?min=70000&sort=price';
+  const filterScope2 = queue._refinementScope({
+    id: 'f1', role: 'label', sourceText: '美品中古',
+    element: { closest: s => s.includes('form') ? {} : null },
+  });
+  assert.equal(filterScope1, filterScope2, 'UI/filter scope must survive query param changes');
+
+  // Azure groups identical sourceText across different roles
+  j.SegmentCollector.segments.clear();
+  const az1 = { id: 'az1', role: 'text', sourceText: '超美品バッテリー95%以上', state: 'discovered', priority: 'visible', element: { isConnected: true, tagName: 'DIV', textContent: '超美品バッテリー95%以上' } };
+  const az2 = { id: 'az2', role: 'link', sourceText: '超美品バッテリー95%以上', state: 'discovered', priority: 'visible', element: { isConnected: true, tagName: 'A', textContent: '超美品バッテリー95%以上' } };
+  j.SegmentCollector.segments.set('az1', az1);
+  j.SegmentCollector.segments.set('az2', az2);
+  j.VisibilityScheduler.getTranslationQueue = () => [az1, az2];
+  j.State.settings.autoGeminiRefinement = false;
+  j.State.settings.useFastNmt = true;
+  queue._azureBusy = false;
+  let azureSentCount = 0;
+  j.FastNMTClient.translateBatch = async items => {
+    azureSentCount = items.length;
+    return { values: ['Отличное состояние, батарея от 95%'] };
+  };
+  await queue.process();
+  assert.equal(azureSentCount, 1, 'Azure must deduplicate identical sourceText regardless of DOM role');
+  assert.equal(az1.translation, 'Отличное состояние, батарея от 95%');
+  assert.equal(az2.translation, 'Отличное состояние, батарея от 95%');
+  j.Renderer.render = prevRenderFn;
+
+  // --- Stage 5: Telemetry includes pageProfile and byFitStrategy ---
+  const report = j.Telemetry.buildReport();
+  assert.ok(report.counts.byFitStrategy, 'Telemetry counts must expose byFitStrategy');
+
+  // --- Stage 6 (v2.1.2): Universal Filter-Link Container Split, Letter-Spacing CSS, Centered Capsule & Free Link Growth ---
+  const cssDump = [];
+  const origDocForCss = global.document;
+  global.document = {
+    getElementById: () => null,
+    head: { appendChild: n => cssDump.push(n.textContent || '') },
+    createElement: () => ({ id: '', textContent: '', setAttribute: () => {} }),
+  };
+  j.Renderer.installStyles();
+  global.document = origDocForCss;
+  const installedCss = cssDump.join('\n');
+  assert.ok(installedCss.includes('orig-value'), 'installStyles must reset typography on input[data-jrt-orig-value]');
+  assert.ok(installedCss.includes('option[data-jrt-orig-text]'), 'installStyles must reset typography on option');
+  assert.ok(!/p\[data-jrt-orig-text\][\s\S]*?text-align:\s*left/.test(installedCss), 'must not force text-align: left on all p/div');
+  assert.ok(installedCss.includes('data-jrt-justify-reset="1"'), 'must reset text-align only for justify elements');
+
+  assert.equal(j.Glossary.lookup('ご利用ガイド'), 'Гид');
+  assert.equal(j.Glossary.lookup('店舗情報'), 'Магазины');
+  assert.equal(j.Glossary.lookup('その他メーカー'), 'Другие бренды');
+  assert.equal(j.Glossary.lookup('新製品'), 'Новинки');
+
+  // Filter container wrapping unit text + 2 Japanese <a> range links must be skipped so <a> links collect independently
+  const prevDocTree = global.document;
+  const makeLink = (txt) => {
+    const tNode = { nodeType: 3, nodeValue: txt, parentElement: null };
+    const linkEl = {
+      nodeType: 1, tagName: 'A', hidden: false, children: [], childNodes: [tNode], textContent: txt,
+      getAttribute: () => null, hasAttribute: () => false, setAttribute: () => {},
+      matches: sel => /\ba\b/i.test(sel),
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      ownerDocument: null,
+    };
+    tNode.parentElement = linkEl;
+    return { tNode, linkEl };
+  };
+  const linkA1 = makeLink('1円〜100,000円');
+  const linkA2 = makeLink('100,001円〜120,000円');
+  const unitText = { nodeType: 3, nodeValue: '円〜 ', parentElement: null };
+  const filterBox = {
+    nodeType: 1, tagName: 'DD', hidden: false,
+    children: [linkA1.linkEl, linkA2.linkEl],
+    childNodes: [unitText, linkA1.linkEl, linkA2.linkEl],
+    textContent: '円〜 1円〜100,000円 100,001円〜120,000円',
+    getAttribute: () => null, hasAttribute: () => false, setAttribute: () => {},
+    matches: sel => /\bdd\b/i.test(sel),
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: sel => sel.includes('a,button') ? [linkA1.linkEl, linkA2.linkEl] : [],
+  };
+  unitText.parentElement = filterBox;
+  const fakeWalker = (root, what, filter) => {
+    const nodes = [];
+    const walk = n => {
+      const verdict = filter?.acceptNode ? filter.acceptNode(n) : 1;
+      if (verdict === 2) return;
+      if (verdict === 1 && n.nodeType === 3) nodes.push(n);
+      for (const c of (n.childNodes || [])) walk(c);
+    };
+    for (const c of (root.childNodes || [])) walk(c);
+    let idx = 0;
+    return { nextNode: () => nodes[idx++] || null };
+  };
+  global.document = { createTreeWalker: fakeWalker };
+  filterBox.ownerDocument = global.document;
+  linkA1.linkEl.ownerDocument = global.document;
+  linkA2.linkEl.ownerDocument = global.document;
+  assert.equal(j.SegmentCollector.shouldCollectElement(filterBox, true), false, 'multi-link filter wrapper must NOT concatenate all <a> links');
+  assert.equal(j.SegmentCollector.shouldCollectElement(linkA1.linkEl, true), true, 'individual filter <a> link must remain collectible');
+  global.document = prevDocTree;
+
+  // Unclipped <a> outside <nav> & medium <span> (60px) allow growWidth: true; centered prose keeps center align
+  globalThis.__JRT_TEST_LAYOUT = true;
+  const prevWin2 = global.window;
+  const outerNavLink = {
+    nodeType: 1, tagName: 'A', style: {}, children: [],
+    scrollWidth: 65, clientWidth: 65, scrollHeight: 18, clientHeight: 18,
+    ownerDocument: { body: { matches: () => false } }, parentElement: null,
+    matches: () => false, closest: () => null, querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 65, height: 18, top: 10, bottom: 28, right: 75 }),
+  };
+  const mediumSpan = {
+    nodeType: 1, tagName: 'SPAN', style: {}, children: [],
+    scrollWidth: 60, clientWidth: 60, scrollHeight: 18, clientHeight: 18,
+    ownerDocument: { body: { matches: () => false } }, parentElement: null,
+    matches: () => false, closest: () => null, querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 60, height: 18, top: 10, bottom: 28, right: 70 }),
+  };
+  const centeredCopy = { style: new Map(), setProperty: null };
+  centeredCopy.style.setProperty = (k, v) => centeredCopy.style.set(k, v);
+  j.Renderer._styleRussianProse(centeredCopy, 'center');
+  assert.equal(centeredCopy.style.get('text-align'), undefined, 'centered capsule must NOT be forced to start/left');
+  const justifiedCopy = { style: new Map(), setProperty: null };
+  justifiedCopy.style.setProperty = (k, v) => justifiedCopy.style.set(k, v);
+  j.Renderer._styleRussianProse(justifiedCopy, 'justify');
+  assert.equal(justifiedCopy.style.get('text-align'), 'start', 'justify paragraph must reset text-align to start');
+
+  global.window = {
+    innerWidth: 1200, innerHeight: 800,
+    getComputedStyle: n => ({
+      display: 'inline-block', position: 'static', lineHeight: '18px', fontSize: '14px',
+      overflowX: 'visible', overflowY: 'visible', textOverflow: 'clip', webkitLineClamp: 'none',
+      whiteSpace: 'normal', maxWidth: 'none', textAlign: 'center',
+    }),
+  };
+  outerNavLink.parentElement = outerNavLink.ownerDocument.body;
+  mediumSpan.parentElement = mediumSpan.ownerDocument.body;
+  const linkBoxes = j.LayoutSafety.measureConstraints(outerNavLink, false, false);
+  assert.equal(linkBoxes[0].growWidth, true, 'unclipped outer <a> link without explicitWidth allows growWidth');
+  const medBoxes = j.LayoutSafety.measureConstraints(mediumSpan, false, false);
+  assert.equal(medBoxes[0].fixedBudget, false, 'medium unclipped 60px inline-block span must NOT have fixedBudget');
+  assert.equal(medBoxes[0].growWidth, true, 'medium unclipped 60px inline-block span must allow growWidth');
+  delete globalThis.__JRT_TEST_LAYOUT;
+  global.window = prevWin2;
+
+  // --- Stage 7 (v2.1.3): Calendar year, weekday headers, SPA live overwrite stale detection, break-word CSS & free control growth ---
+  assert.equal(j.Glossary.lookup('2026年'), '2026 г.');
+  assert.equal(j.Glossary.lookup('2026年12月'), 'дек. 2026');
+  assert.equal(j.Glossary.lookup('プラン(10)'), 'Тарифы (10)');
+  assert.equal(j.Glossary.lookup('お部屋(2)'), 'Номера (2)');
+  assert.equal(j.Glossary.lookup('空室検索'), 'Поиск мест');
+  assert.equal(j.Glossary.lookup('こだわり検索'), 'Фильтры');
+  assert.equal(j.Glossary.lookup('宿泊日未定'), 'Без дат');
+  assert.equal(j.Glossary.lookup('表示切替 ：'), 'Вид:');
+
+  // Curated UI beats stale cache-nmt
+  cache.set('空室検索', 'gemini-test', 'Поиск вакансий', 'link', 'nmt');
+  const staleVacSeg = { id: 'vac1', sourceText: '空室検索', role: 'link', element: { getBoundingClientRect: () => ({ width: 99 }), closest: () => null } };
+  assert.equal(queue.canResolveInstantly(staleVacSeg, 'gemini-test')?.translation, 'Поиск мест');
+
+  // Calendar weekday headers (日..土) collected when 3+ weekday cells share a row/header; standalone 日 skipped
+  const wkRow = { nodeType: 1, tagName: 'TR', children: [], querySelectorAll: () => wkCells };
+  const wkCells = ['日', '月', '火', '水', '木', '金', '土'].map(d => {
+    const cell = {
+      nodeType: 1, tagName: 'TH', textContent: d, isConnected: true, hidden: false,
+      children: [], childNodes: [{ nodeType: 3, nodeValue: d }],
+      getAttribute: () => null, hasAttribute: () => false, setAttribute: () => {},
+      matches: s => /(?:^|,)\s*th\b/i.test(s), closest: s => (/(?:^|,)\s*tr\b/i.test(s) ? wkRow : null),
+      querySelector: () => null, querySelectorAll: () => [],
+      parentElement: wkRow, ownerDocument: { documentElement: { getAttribute: () => 'ja' }, createTreeWalker: null },
+    };
+    cell.childNodes[0].parentElement = cell;
+    return cell;
+  });
+  wkRow.children = wkCells;
+  j.SegmentCollector.reset();
+  const collectedWkIds = j.SegmentCollector.collect({ isConnected: true, matches: () => false, querySelectorAll: () => wkCells, ownerDocument: wkCells[0].ownerDocument });
+  assert.equal(collectedWkIds.length, 7, 'all 7 Japanese weekday headers must be collected');
+  assert.equal(queue.canResolveInstantly(j.SegmentCollector.segments.get(collectedWkIds[0]))?.translation, 'Вс');
+
+  // SPA overwriting translated `replace` element with new Japanese `プラン(10)` must trigger detectStale
+  j.SegmentCollector.reset();
+  j.State.settings = { displayMode: 'translation' };
+  const spaAttrs = new Map([['data-jrt-orig-text', 'プラン(0)']]);
+  const spaEl = {
+    nodeType: 1, tagName: 'H3', isConnected: true,
+    childNodes: [{ nodeType: 3, nodeValue: 'プラン(10)' }],
+    textContent: 'プラン(10)',
+    getAttribute: k => (spaAttrs.has(k) ? spaAttrs.get(k) : null),
+    hasAttribute: k => spaAttrs.has(k),
+    setAttribute: (k, v) => spaAttrs.set(k, String(v)),
+    removeAttribute: k => spaAttrs.delete(k),
+    matches: () => false, querySelectorAll: () => [],
+  };
+  spaEl.childNodes[0].parentElement = spaEl;
+  const spaSeg = { id: 'spa1', element: spaEl, sourceText: 'プラン(0)', translation: 'План (0)', role: 'heading', state: 'translated', renderMode: 'replace', retries: 0 };
+  j.SegmentCollector.segments.set('spa1', spaSeg);
+  j.SegmentCollector.elementToId.set(spaEl, 'spa1');
+  const staleRes = j.SegmentCollector.detectStale();
+  assert.deepEqual(staleRes, ['spa1'], 'SPA live text update inside replaced element must re-queue');
+  assert.equal(spaSeg.sourceText, 'プラン(10)');
+  assert.equal(spaSeg.state, 'discovered');
+
+  // break-word (no overflow-wrap: anywhere) & free control horizontal growth inside spacious container
+  const cssDump2 = [];
+  const prevDocCss2 = global.document;
+  global.document = {
+    getElementById: () => null,
+    head: { appendChild: n => cssDump2.push(n.textContent || '') },
+    createElement: () => ({ id: '', textContent: '', setAttribute: () => {} }),
+  };
+  j.Renderer.installStyles();
+  global.document = prevDocCss2;
+  assert.ok(!cssDump2.join('\n').includes('overflow-wrap: anywhere'), 'must NOT break Russian words mid-syllable with overflow-wrap: anywhere');
+
+  globalThis.__JRT_TEST_LAYOUT = true;
+  const prevWin3 = global.window;
+  const parentBox = {
+    nodeType: 1, tagName: 'DIV', style: {}, children: [],
+    scrollWidth: 340, clientWidth: 340, scrollHeight: 40, clientHeight: 40,
+    ownerDocument: { body: { matches: () => false } }, parentElement: null,
+    matches: () => false, closest: () => null, querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 340, height: 40, top: 10, bottom: 50, left: 0, right: 340 }),
+  };
+  const labelCtrl = {
+    nodeType: 1, tagName: 'LABEL', style: {}, children: [],
+    scrollWidth: 74, clientWidth: 74, scrollHeight: 20, clientHeight: 20,
+    ownerDocument: parentBox.ownerDocument, parentElement: parentBox,
+    matches: sel => /\blabel\b/i.test(sel),
+    closest: sel => (sel.includes('label') ? labelCtrl : null),
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 74, height: 20, top: 15, bottom: 35, left: 10, right: 84 }),
+  };
+  parentBox.parentElement = parentBox.ownerDocument.body;
+  global.window = {
+    innerWidth: 1200, innerHeight: 800,
+    getComputedStyle: n => ({
+      display: n === parentBox ? 'block' : 'inline-block',
+      position: 'static', lineHeight: '20px', fontSize: '14px',
+      overflowX: 'visible', overflowY: 'visible', textOverflow: 'clip', webkitLineClamp: 'none',
+      whiteSpace: 'normal', maxWidth: 'none', flexWrap: 'nowrap',
+    }),
+  };
+  const labelBoxes = j.LayoutSafety.measureConstraints(labelCtrl, false, false);
+  assert.equal(labelBoxes[0].growWidth, true, 'unclipped non-nav control in spacious container allows growWidth');
+  delete globalThis.__JRT_TEST_LAYOUT;
+  global.window = prevWin3;
+
+  // --- Stage 8 (v2.1.4): Card container-escape & sibling-collision prevent button overflow; stale Gemini lock resets on version bump ---
+  const calYearSeg = {
+    sourceText: '2026年', role: 'text',
+    element: { getBoundingClientRect: () => ({ width: 50 }), closest: () => null, nextElementSibling: { textContent: 'Декабрь', getAttribute: () => '12月' } },
+  };
+  assert.equal(queue.canResolveInstantly(calYearSeg)?.translation, '2026 г. ', 'calendar year adds space before translated month sibling');
+
+  // Stale error lock from previous version is cleared cleanly in _reserveRefinement
+  store.set(queue.AUTO_USAGE_KEY, { month: '2099-12', day: '2099-12-08', dayCalls: 1, dayTokens: 500, blocked: true, resumeAt: Date.now() + 500000, schemaVersion: '2.1.3' });
+  const revUsage = await queue._reserveRefinement(1000, Date.now(), 'gemini');
+  assert.ok(!revUsage.blocked && !revUsage.wait, 'stale error lock from earlier version must NOT stay blocked after update');
+
+  // Card button escaping card boundary / colliding with price sibling triggers container-escape & auto-wraps inside --jrt-fit-max-w
+  globalThis.__JRT_TEST_LAYOUT = true;
+  const prevWin4 = global.window;
+  const card = {
+    nodeType: 1, tagName: 'DIV', className: 'plan-card', style: {}, children: [],
+    scrollWidth: 260, clientWidth: 260, scrollHeight: 300, clientHeight: 300,
+    ownerDocument: { body: { matches: () => false } }, parentElement: null,
+    matches: () => false, closest: () => null, querySelector: () => null,
+    getBoundingClientRect: () => ({ left: 0, right: 260, top: 0, bottom: 300, width: 260, height: 300 }),
+  };
+  card.parentElement = card.ownerDocument.body;
+  const footerRow = {
+    nodeType: 1, tagName: 'DIV', className: 'footer-row', style: {}, children: [],
+    scrollWidth: 240, clientWidth: 240, scrollHeight: 44, clientHeight: 44,
+    ownerDocument: card.ownerDocument, parentElement: card,
+    matches: () => false, closest: () => null, querySelector: () => null,
+    getBoundingClientRect: () => ({ left: 10, right: 250, top: 240, bottom: 284, width: 240, height: 44 }),
+  };
+  const priceSib = {
+    nodeType: 1, tagName: 'SPAN', style: {}, children: [],
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({ left: 10, right: 110, top: 245, bottom: 279, width: 100, height: 34 }),
+  };
+  const cardBtnAttrs = new Map();
+  const cardBtnStyleProps = new Map();
+  const cardBtnText = { nodeType: 3, nodeValue: '部屋選択・詳細へ', parentElement: null };
+  const cardBtn = {
+    nodeType: 1, tagName: 'BUTTON', isConnected: true, children: [], childNodes: [cardBtnText],
+    textContent: '部屋選択・詳細へ',
+    style: { setProperty: (k, v) => cardBtnStyleProps.set(k, v), removeProperty: k => cardBtnStyleProps.delete(k) },
+    scrollWidth: 110, clientWidth: 110, scrollHeight: 34, clientHeight: 34,
+    ownerDocument: card.ownerDocument, parentElement: footerRow,
+    getAttribute: k => (cardBtnAttrs.has(k) ? cardBtnAttrs.get(k) : null),
+    setAttribute: (k, v) => cardBtnAttrs.set(k, String(v)),
+    hasAttribute: k => cardBtnAttrs.has(k),
+    removeAttribute: k => cardBtnAttrs.delete(k),
+    matches: sel => /\bbutton\b/i.test(sel),
+    closest: sel => (/\bbutton\b/i.test(sel) ? cardBtn : null),
+    querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => {
+      const fit = cardBtnAttrs.get('data-jrt-fit') || '';
+      const txt = cardBtnText.nodeValue || '';
+      if (txt.includes('Выбор') && !fit.includes('wrap') && !fit.includes('ellipsis')) {
+        return { left: 130, right: 370, top: 245, bottom: 279, width: 240, height: 34 };
+      }
+      if (fit.includes('wrap')) {
+        return { left: 130, right: 248, top: 243, bottom: 281, width: 118, height: 38 };
+      }
+      return { left: 130, right: 240, top: 245, bottom: 279, width: 110, height: 34 };
+    },
+  };
+  cardBtnText.parentElement = cardBtn;
+  footerRow.children = [priceSib, cardBtn];
+  card.children = [footerRow];
+  global.window = {
+    innerWidth: 1200, innerHeight: 800,
+    getComputedStyle: n => ({
+      display: n === footerRow ? 'flex' : (n === card ? 'block' : 'inline-block'),
+      position: 'static', lineHeight: '18px', fontSize: '14px',
+      backgroundColor: n === cardBtn ? 'rgb(0, 112, 243)' : 'rgba(0, 0, 0, 0)',
+      borderLeftWidth: '0px', borderRightWidth: '0px',
+      overflowX: 'visible', overflowY: 'visible', textOverflow: 'clip', webkitLineClamp: 'none',
+      whiteSpace: 'nowrap', maxWidth: 'none', flexWrap: 'nowrap',
+    }),
+  };
+  j.State.settings = { ...j.DEFAULT_SETTINGS, displayMode: 'translation' };
+  const btnSeg = { id: 'cb1', sourceText: '部屋選択・詳細へ', translation: 'Выбор номеров и подробности', element: cardBtn, role: 'button', state: 'translated' };
+  j.Renderer.render(btnSeg);
+  assert.equal(cardBtn.hasAttribute('data-jrt-layout-fallback'), false, 'card button must adapt without escaping or falling back');
+  assert.ok(['wrap', 'shrink-1', 'shrink-2', 'clamp-2', 'ellipsis'].includes(btnSeg.fitStrategy), 'card button must apply fitting strategy');
+  assert.ok(cardBtnStyleProps.get('--jrt-fit-max-w'), 'cascade must bound --jrt-fit-max-w to card slot width');
+  delete globalThis.__JRT_TEST_LAYOUT;
+  global.window = prevWin4;
+
+  // --- Stage 9 (v2.1.5): Daily seamless RemoteUpdater & key preservation ---
+  assert.equal(j.RemoteUpdater.compareVersions('2.1.10', '2.1.5'), 1);
+  assert.equal(j.RemoteUpdater.compareVersions('2.1.5', '2.1.5'), 0);
+  assert.equal(j.RemoteUpdater.parseMetaVersion('// @version   2.2.0\n'), '2.2.0');
+  const validHeader = '// ==UserScript==\n// @namespace    personal.ja-ru-smart-translator\n// @version      9.9.9\n';
+  const validRemoteBody = validHeader + 'const LanguageDetector={}; const RequestQueue={}; //' + 'x'.repeat(51000);
+  assert.equal(j.RemoteUpdater.isValidRemoteScript(validRemoteBody, '9.9.9').valid, true);
+  assert.equal(j.RemoteUpdater.isValidRemoteScript('not a userscript', '9.9.9').valid, false);
+
+  store.set('jrt_pilot_apikey', 'AIza_preserved_gemini');
+  store.set('jrt_pilot_groq_apikey', 'gsk_preserved_groq');
+  store.delete('jrt_pilot_remote_runtime_v1');
+  store.delete('jrt_pilot_remote_update_check_v1');
+  const prevFetchText = j.RemoteUpdater._fetchText;
+  let metaFetches = 0;
+  let scriptFetches = 0;
+  j.RemoteUpdater._fetchText = async url => {
+    if (url.endsWith('.meta.js')) { metaFetches++; return validHeader; }
+    scriptFetches++;
+    return validRemoteBody;
+  };
+  const baseNow = Date.now();
+  const upRes1 = await j.RemoteUpdater.checkDailyUpdate(baseNow);
+  assert.equal(upRes1.status, 'cached-runtime');
+  assert.equal(upRes1.version, '9.9.9');
+  assert.equal(store.get('jrt_pilot_remote_runtime_v1')?.version, '9.9.9');
+  // 24h cooldown prevents repeated fetches on same day
+  const upRes2 = await j.RemoteUpdater.checkDailyUpdate(baseNow + 3600000);
+  assert.equal(upRes2.skipped, 'cooldown');
+  assert.equal(metaFetches, 1);
+  assert.equal(scriptFetches, 1);
+  // API keys remain intact in GM storage across updates
+  assert.equal(await j.Settings.getApiKey(), 'AIza_preserved_gemini');
+  assert.equal(await j.Settings.getGroqApiKey(), 'gsk_preserved_groq');
+  j.RemoteUpdater._fetchText = prevFetchText;
+
+  j.State.active = false;
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });
