@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.1.5
+// @version      2.2.0
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,11 +39,15 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.1.5';
+  const SCRIPT_VERSION = '2.2.0';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
   const CSS_PREFIX = 'jrt-';
+
+  function isPageHidden() {
+    return typeof document !== 'undefined' && Boolean(document.hidden) && !document.hasFocus?.();
+  }
 
   const hasGM = (typeof GM !== 'undefined');
   const hasGMgetValue = hasGM && typeof GM.getValue === 'function';
@@ -203,7 +207,7 @@
       });
     },
 
-    _buildTabCounts() {
+    _buildTabCounts(includeSamples = false) {
       const byPriority = { visible: 0, prefetch: 0, background: 0 };
       const byState = { discovered: 0, 'in-flight': 0, translated: 0, failed: 0, stale: 0 };
       const byMode = { bilingual: 0, replace: 0, compact: 0, tooltip: 0, option: 0, placeholder: 0 };
@@ -221,7 +225,7 @@
             byFitStrategy[seg.fitStrategy] = (byFitStrategy[seg.fitStrategy] || 0) + 1;
           }
 
-          if (layoutSamples.length < 25 && (seg.state === 'failed' || seg.priority === 'visible')) {
+          if (includeSamples && layoutSamples.length < 25 && (seg.state === 'failed' || seg.priority === 'visible')) {
             const rect = (seg.element && typeof seg.element.getBoundingClientRect === 'function')
               ? seg.element.getBoundingClientRect()
               : { width: 0, height: 0, top: 0 };
@@ -249,7 +253,7 @@
     },
 
     _buildCurrentTabSummary() {
-      const { byPriority, byState, byMode, byFitStrategy } = this._buildTabCounts();
+      const { byPriority, byState, byMode, byFitStrategy } = this._buildTabCounts(false);
       return {
         tabId: this._tabId,
         updatedAt: new Date().toISOString(),
@@ -335,7 +339,7 @@
     },
 
     buildReport(globalStored = null) {
-      const { layoutSamples } = this._buildTabCounts();
+      const { layoutSamples } = this._buildTabCounts(true);
       const safeSettings = typeof Settings !== 'undefined' ? Settings.exportSafeConfig() : {};
       const globalData = globalStored || this._globalCache || { tabs: {}, apiCalls: [] };
       const currentTabSummary = this._buildCurrentTabSummary();
@@ -448,9 +452,6 @@
 
     // Per-domain settings
     disabledDomains: [],
-
-    // Site adapters
-    enableAtHomeAdapter: true,
 
     // UI
     uiCollapsed: false,
@@ -629,7 +630,7 @@
     CYRILLIC_RE: /[\u0400-\u04FF]/,
     JP_PUNCT_RE: /[\u3000-\u303F\uFF01-\uFF60]/,
     JP_CHARS_RE: /[円万駅畳坪階築賃敷礼割抜税込歩㎡]/,
-    CN_ONLY_HINT_RE: /[这那你我们她它们没很么着过吧呢吗]/g,
+    CN_ONLY_HINT_RE: /[这那你我们她它们没很么着过吧呢吗阳装]/g,
 
     SKIP_SELECTOR: [
       'script', 'style', 'noscript', 'textarea', 'pre', 'code',
@@ -764,7 +765,7 @@
         if (cnHints >= 1) return false;
 
         if (this.JP_CHARS_RE.test(trimmed)) return true;
-        if (cjk <= 10 && (pageIsJapanese || (typeof State !== 'undefined' && State.detection?.isJapanese))) {
+        if (pageIsJapanese || (typeof State !== 'undefined' && State.detection?.isJapanese)) {
           return true;
         }
       }
@@ -854,6 +855,8 @@
 
     STRUCTURAL_BLOCK_SELECTOR: 'p,h1,h2,h3,h4,h5,h6,li,td,th,dt,dd,blockquote,figcaption,summary,caption,table,ul,ol,dl,div,section,article,figure,nav,header,main,aside,footer',
 
+    CELL_CONTROL_SELECTOR: 'button,[role=button],a[onclick],a[href^="javascript:"],a[href="#"],a[class*="btn"],a[class*="button"]',
+
     INTERACTIVE_CONTROL_SELECTOR: 'a,button,label,select,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"]',
 
     OWN_SELECTOR: `[data-${CSS_PREFIX}own],.${CSS_PREFIX}translation,.${CSS_PREFIX}tooltip,#${CSS_PREFIX}ui-root`,
@@ -869,6 +872,18 @@
     },
 
     extractText(el, ignoreOrigAttr = false) {
+      if (!el) return '';
+      if (!ignoreOrigAttr && this._extractCache?.has(el)) {
+        return this._extractCache.get(el);
+      }
+      const result = this._extractTextRaw(el, ignoreOrigAttr);
+      if (!ignoreOrigAttr && this._extractCache) {
+        this._extractCache.set(el, result);
+      }
+      return result;
+    },
+
+    _extractTextRaw(el, ignoreOrigAttr = false) {
       if (!el) return '';
       const tag = (el.tagName || '').toUpperCase();
 
@@ -909,11 +924,19 @@
       let text = '';
       let lastParent = null;
 
+      const isCell = tag === 'TD' || tag === 'TH';
+      const controlSelector = this.CELL_CONTROL_SELECTOR;
       const walker = doc.createTreeWalker(el, 5 /* SHOW_ELEMENT | SHOW_TEXT */, {
         acceptNode(node) {
           if (node.nodeType === 1 /* ELEMENT_NODE */) {
             const t = node.tagName.toUpperCase();
+            if (isCell && node.matches?.(controlSelector)) return 2;
             if (node !== el && node.hasAttribute?.(`data-${CSS_PREFIX}id`)) return 2;
+            if (node.hidden || node.getAttribute('aria-hidden') === 'true') return 2;
+            if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+              const style = window.getComputedStyle(node);
+              if (style.display === 'none' || style.visibility === 'hidden') return 2;
+            }
             if (t === 'RT' || t === 'RP' || t === 'SELECT' || t === 'OPTION' || t === 'OPTGROUP' || t === 'INPUT') {
               return 2 /* FILTER_REJECT */;
             }
@@ -938,7 +961,7 @@
 
         // Ignore standalone decorative arrow/chevron text nodes inside buttons (`>`, `›`, `→`, `▸`)
         const trimmedVal = val.trim();
-        if (node.parentElement !== el && /^[>›»→▸▹▶▼▾⌄+＋×]$/.test(trimmedVal)) {
+        if (/^[\uE000-\uF8FF]+$/u.test(trimmedVal) || (node.parentElement !== el && /^[>›»→▸▹▶▼▾⌄+＋×]$/.test(trimmedVal))) {
           continue;
         }
 
@@ -1016,10 +1039,69 @@
       return false;
     },
 
+    LIVE_SELECTOR: '[role="timer"],[data-jrt-live]',
+    _liveChanges: new WeakMap(),
+
+    isCountdown(text) {
+      if (!text || text.length > 160) return false;
+      const value = text.normalize('NFKC').trim();
+      if (value.length > 120 || !/\d+\s*秒/.test(value)) return false;
+      return /(?:残り|まで|あと|残り時間)[^。！？]*\d/.test(value)
+        || /^(?:約\s*)?(?:\d+\s*(?:日|時間|分)\s*)+\d+\s*秒$/.test(value);
+    },
+
+    markLive(el) {
+      if (el.hasAttribute('data-jrt-live')) return;
+      el.setAttribute('data-jrt-live', '1');
+      // Evict existing translations both inside the counter and on its enclosing segments.
+      const affected = [...el.querySelectorAll('[data-jrt-id]')];
+      for (let node = el; node; node = node.parentElement) {
+        if (this.elementToId.has(node)) affected.push(node);
+      }
+      for (const node of affected) {
+        const id = this.elementToId.get(node);
+        if (!id) continue;
+        Renderer._removeTranslation(id, node.ownerDocument, true);
+        node.removeAttribute('data-jrt-id');
+        node.removeAttribute('data-jrt-state');
+        node.removeAttribute('data-jrt-src');
+        node.removeAttribute('data-jrt-provider');
+        node.removeAttribute('data-jrt-draft');
+        node.removeAttribute('data-jrt-mode');
+        this.elementToId.delete(node);
+        this.segments.delete(id);
+      }
+    },
+
+    observeLiveChange(el, before, after, now = Date.now()) {
+      if (!el || el.closest?.(this.OWN_SELECTOR)) return false;
+      if (el.closest?.(this.LIVE_SELECTOR)) return true;
+      if (this.isCountdown(after) || this.isCountdown(el.textContent)) {
+        this.markLive(el);
+        return true;
+      }
+      // Detect unlabeled fast counters without treating a single filter or price update as live.
+      if (!before || !after || before === after || after.length > 100 ||
+          !/[0-9０-９]/.test(after) || !LanguageDetector.isJapaneseText(after, true)) return false;
+      const mask = text => text.replace(/[0-9０-９]+/g, '#');
+      const pattern = mask(after);
+      if (mask(before) !== pattern) return false;
+      const previous = this._liveChanges.get(el);
+      this._liveChanges.set(el, { now, pattern, value: after });
+      if (previous?.pattern !== pattern || previous.value === after || now - previous.now > 2500) return false;
+      this.markLive(el);
+      return true;
+    },
+
     shouldCollectElement(el, pageIsJapanese) {
       if (!el || el.nodeType !== 1) return false;
       if (el.matches?.(LanguageDetector.SKIP_SELECTOR)) return false;
       if (el.matches?.(this.OWN_SELECTOR) || el.closest?.(this.OWN_SELECTOR)) return false;
+      if (el.closest?.(this.LIVE_SELECTOR) || el.querySelector?.(this.LIVE_SELECTOR)) return false;
+      if (this.isCountdown(el.textContent)) {
+        this.markLive(el);
+        return false;
+      }
 
       const tag = el.tagName.toUpperCase();
       if (tag === 'SELECT') return false;
@@ -1054,12 +1136,33 @@
         if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
       }
 
+      const cellControl = el.closest?.(this.CELL_CONTROL_SELECTOR);
+      const enclosingCell = cellControl?.closest?.('td,th');
       let parent = el.parentElement;
       while (parent) {
+        if (parent === enclosingCell) break;
+
         if (this.elementToId.has(parent) || parent.hasAttribute?.(`data-${CSS_PREFIX}id`)) {
           return false;
         }
         parent = parent.parentElement;
+      }
+
+      // Keep a short caption with purely typographical children as one translation unit.
+      // A nested link, control, image, hidden annotation or block needs its own lifecycle.
+      if (el.children?.length && el.closest?.('a,button,[role="button"],h1,h2,h3') &&
+          /^(SPAN|A|BUTTON|DIV|H[123])$/.test(tag) &&
+          !el.querySelector('[hidden],[aria-hidden],[role],[tabindex],[onclick]') &&
+          Array.from(el.querySelectorAll('*')).every(child => {
+            if (!/^(SPAN|STRONG|B|EM|SMALL|BR)$/.test((child.tagName || '').toUpperCase())) return false;
+            if (typeof getComputedStyle !== 'function') return true;
+            const style = getComputedStyle(child);
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+            // A link with a title and description on separate lines is not a single caption.
+            return tag !== 'A' || /^(inline|contents)/.test(style.display);
+          })) {
+        const caption = this.extractText(el);
+        if (caption.length <= 100 && LanguageDetector.isJapaneseText(caption, pageIsJapanese)) return true;
       }
 
       const childBlocks = el.querySelectorAll
@@ -1128,7 +1231,7 @@
       if (tag === 'SPAN' || tag === 'A' || tag === 'STRONG' || tag === 'EM' || tag === 'B' || tag === 'SMALL' || tag === 'MARK' || tag === 'TIME' || tag === 'FONT') {
         const blockParent = el.closest?.('p,h1,h2,h3,h4,h5,h6,dt,dd,th,td,li,blockquote,figcaption,summary,caption,button,label');
         const parentOwned = Boolean(blockParent && (this.elementToId.has(blockParent) || blockParent.hasAttribute?.(`data-${CSS_PREFIX}id`) || blockParent.matches?.('a,button,label')));
-        if (blockParent && blockParent !== el &&
+        if (blockParent && blockParent !== el && blockParent !== enclosingCell &&
             (!el.matches?.(this.INTERACTIVE_CONTROL_SELECTOR) || parentOwned) &&
             this.hasDirectJapaneseTextNode(blockParent, pageIsJapanese)) {
           return false;
@@ -1182,60 +1285,65 @@
         candidates.push(...Array.from(rootNode.querySelectorAll(this.CANDIDATE_SELECTOR)));
       }
 
-      for (const el of candidates) {
-        if (count >= limit) break;
-        if (this.elementToId.has(el)) continue;
-        if (!this.shouldCollectElement(el, pageIsJapanese)) continue;
+      this._extractCache = new WeakMap();
+      try {
+        for (const el of candidates) {
+          if (count >= limit) break;
+          if (this.elementToId.has(el)) continue;
+          if (!this.shouldCollectElement(el, pageIsJapanese)) continue;
 
-        const text = this.extractText(el);
-        if (!text) continue;
-        if (text.length < 2) {
-          const isSingleCurrencyLabel = text === '円' &&
-            Boolean(el.previousElementSibling?.tagName === 'INPUT' || el.parentElement?.querySelector?.('input'));
-          const isShortStatusLabel = /^(無|有|要|可|満|空)$/.test(text) &&
-            /^(TD|TH|DT|DD|BUTTON|A|LABEL|SPAN)$/.test(el.tagName || '');
-          const isWeekdayHeader = /^[日月火水木金土]$/.test(text) && (() => {
-            const container = el.closest?.('tr,thead,[role="row"]') || el.parentElement;
-            const scope = container?.parentElement || container;
-            if (!scope?.children && !scope?.querySelectorAll) return false;
-            const siblings = scope.querySelectorAll ? Array.from(scope.querySelectorAll('th,td,span,div,li,[role="columnheader"]')) : Array.from(container.children || []);
-            let wkCount = 0;
-            for (const sib of siblings) {
-              const st = (sib.textContent || '').trim();
-              if (/^[日月火水木金土]$/.test(st)) wkCount++;
-              if (wkCount >= 3) return true;
-            }
-            return false;
-          })();
-          if (!isSingleCurrencyLabel && !isShortStatusLabel && !isWeekdayHeader) continue;
+          const text = this.extractText(el);
+          if (!text) continue;
+          if (text.length < 2) {
+            const isSingleCurrencyLabel = text === '円' &&
+              Boolean(el.previousElementSibling?.tagName === 'INPUT' || el.parentElement?.querySelector?.('input'));
+            const isShortStatusLabel = /^(無|有|要|可|満|空)$/.test(text) &&
+              /^(TD|TH|DT|DD|BUTTON|A|LABEL|SPAN)$/.test(el.tagName || '');
+            const isWeekdayHeader = /^[日月火水木金土]$/.test(text) && (() => {
+              const container = el.closest?.('tr,thead,[role="row"]') || el.parentElement;
+              const scope = container?.parentElement || container;
+              if (!scope?.children && !scope?.querySelectorAll) return false;
+              const siblings = scope.querySelectorAll ? Array.from(scope.querySelectorAll('th,td,span,div,li,[role="columnheader"]')) : Array.from(container.children || []);
+              let wkCount = 0;
+              for (const sib of siblings) {
+                const st = (sib.textContent || '').trim();
+                if (/^[日月火水木金土]$/.test(st)) wkCount++;
+                if (wkCount >= 3) return true;
+              }
+              return false;
+            })();
+            if (!isSingleCurrencyLabel && !isShortStatusLabel && !isWeekdayHeader) continue;
+          }
+
+          if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) continue;
+          if (LanguageDetector.isCyrillicText(text)) continue;
+
+          count++;
+          const id = this._nextId();
+          const segment = {
+            id,
+            element: el,
+            sourceText: text,
+            role: this.detectRole(el),
+            state: 'discovered',
+            translation: null,
+            renderMode: null,
+            resolvedVia: null,
+            nmtDraft: false,
+            discoveredAt: Date.now(),
+            error: null,
+            priority: 'background',
+            retries: 0,
+            lastAttempt: 0,
+          };
+
+          this.segments.set(id, segment);
+          this.elementToId.set(el, id);
+          el.setAttribute(`data-${CSS_PREFIX}id`, id);
+          newIds.push(id);
         }
-
-        if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) continue;
-        if (LanguageDetector.isCyrillicText(text)) continue;
-
-        count++;
-        const id = this._nextId();
-        const segment = {
-          id,
-          element: el,
-          sourceText: text,
-          role: this.detectRole(el),
-          state: 'discovered',
-          translation: null,
-          renderMode: null,
-          resolvedVia: null,
-          nmtDraft: false,
-          discoveredAt: Date.now(),
-          error: null,
-          priority: 'background',
-          retries: 0,
-          lastAttempt: 0,
-        };
-
-        this.segments.set(id, segment);
-        this.elementToId.set(el, id);
-        el.setAttribute(`data-${CSS_PREFIX}id`, id);
-        newIds.push(id);
+      } finally {
+        this._extractCache = null;
       }
 
       if (newIds.length > 0) {
@@ -1293,6 +1401,8 @@
               }
               seg.state = 'discovered';
               seg.sourceText = liveText;
+              seg.autoRefined = false;
+              seg.refinementRetry = null;
               seg.translation = null;
               seg.retries = 0;
               staleIds.push(id);
@@ -1308,6 +1418,8 @@
           }
           seg.state = 'stale';
           seg.sourceText = currentText;
+          seg.autoRefined = false;
+          seg.refinementRetry = null;
           seg.translation = null;
           seg.retries = 0;
 
@@ -1339,6 +1451,8 @@
     _prefetchObserver: null,
     _mutationObserver: null,
     _scrollListenerBound: false,
+    _revealListenersBound: false,
+    _revealHandler: null,
     _scrollTimer: null,
     _visibleIds: new Set(),
     _prefetchIds: new Set(),
@@ -1349,6 +1463,9 @@
     _onNewSegments: null,
 
     init(onNewSegments) {
+      if (this._viewportObserver) { this._viewportObserver.disconnect(); this._viewportObserver = null; }
+      if (this._prefetchObserver) { this._prefetchObserver.disconnect(); this._prefetchObserver = null; }
+      if (this._mutationObserver) { this._mutationObserver.disconnect(); this._mutationObserver = null; }
       this._onNewSegments = onNewSegments;
       this._setupIntersectionObservers();
       this._setupMutationObserver();
@@ -1397,9 +1514,21 @@
 
       window.addEventListener('scroll', () => {
         if (!State.active) return;
+        clearTimeout(RequestQueue._refineTimer);
+        RequestQueue._refineTimer = null;
         clearTimeout(this._scrollTimer);
         this._scrollTimer = setTimeout(() => {
           this.refreshPrioritiesOnScroll();
+          if (this._visibleIds.size < 4 && Date.now() - (this._lastSparseScan || 0) > 1500) {
+            this._lastSparseScan = Date.now();
+            this._scheduleScan(180);
+          }
+          if (typeof RequestQueue !== 'undefined' && typeof RequestQueue.scheduleVisibleRefinement === 'function') {
+            RequestQueue.scheduleVisibleRefinement();
+          }
+          if (typeof UI !== 'undefined' && typeof UI.updateContextStatus === 'function') {
+            UI.updateContextStatus();
+          }
         }, 80);
       }, { passive: true });
     },
@@ -1464,6 +1593,9 @@
         if (changed && this._onNewSegments) {
           this._onNewSegments([]);
         }
+        if (typeof UI !== 'undefined' && typeof UI.updateContextStatus === 'function') {
+          UI.updateContextStatus();
+        }
       }, {
         rootMargin: '40px 0px 80px 0px',
         threshold: [0, 0.01],
@@ -1526,8 +1658,9 @@
     },
 
     _setupRevealListeners() {
-      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
-      const rescan = event => {
+      if (this._revealListenersBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+      this._revealListenersBound = true;
+      this._revealHandler = event => {
         if (!State.active || event.target.closest?.(SegmentCollector.OWN_SELECTOR)) return;
         const target = event.target;
         const menu = target.closest?.('nav,[role="navigation"],[role="menu"],[role="tablist"],[aria-expanded],details,[class*="menu"],[class*="filter"],[class*="accordion"],[class*="dropdown"]');
@@ -1547,7 +1680,7 @@
         if (this._pendingDirtyRoots.size) this._scheduleTargetedScan(event.type === 'click' ? 150 : 80);
       };
       for (const type of ['pointerover', 'focusin', 'click', 'toggle']) {
-        document.addEventListener(type, rescan, true);
+        document.addEventListener(type, this._revealHandler, true);
       }
     },
 
@@ -1559,12 +1692,22 @@
 
         for (const mutation of records) {
           if (mutation.type === 'childList') {
+            const target = mutation.target;
+            if (target.closest?.(SegmentCollector.LIVE_SELECTOR)) continue;
+            if (mutation.addedNodes.length === 1 && mutation.removedNodes.length <= 1 &&
+                mutation.addedNodes[0].nodeType === 3 &&
+                SegmentCollector.observeLiveChange(target, mutation.removedNodes[0]?.nodeValue,
+                  mutation.addedNodes[0].nodeValue)) continue;
             for (const added of mutation.addedNodes) {
               if (added.nodeType === 1) {
                 if (added.classList?.contains(`${CSS_PREFIX}translation`) ||
                     added.classList?.contains(`${CSS_PREFIX}tooltip`) ||
                     added.hasAttribute?.(`data-${CSS_PREFIX}own`) ||
                     added.id === `${CSS_PREFIX}ui-root`) {
+                  continue;
+                }
+                if (added.matches?.('[role="timer"]') || SegmentCollector.isCountdown(added.textContent)) {
+                  SegmentCollector.markLive(added);
                   continue;
                 }
                 this._pendingDirtyRoots.add(added);
@@ -1586,19 +1729,21 @@
             }
           } else if (mutation.type === 'attributes') {
             const el = mutation.target;
-            if (el.closest?.(SegmentCollector.OWN_SELECTOR + ',[hidden],[aria-hidden="true"]')) continue;
             if (mutation.attributeName === 'class' || mutation.attributeName === 'style') {
               if (/^(BR|RT|RP|SUP|SUB)$/.test(el.tagName || '')) continue;
-              if (el.classList?.contains(`${CSS_PREFIX}tooltip-open`) || el.classList?.contains(`${CSS_PREFIX}has-tooltip`)) continue;
-              if (el.closest?.(`[data-${CSS_PREFIX}state="translated"],[data-${CSS_PREFIX}orig-text],[data-${CSS_PREFIX}layout-fallback]`)) continue;
               const nowTs = Date.now();
               if (nowTs - (this._attrScanCooldown.get(el) || 0) < 1000) continue;
+              if (el.classList?.contains(`${CSS_PREFIX}tooltip-open`) || el.classList?.contains(`${CSS_PREFIX}has-tooltip`)) continue;
+              if (el.closest?.(SegmentCollector.OWN_SELECTOR + ',[hidden],[aria-hidden="true"]')) continue;
+              if (el.closest?.(`[data-${CSS_PREFIX}state="translated"],[data-${CSS_PREFIX}orig-text],[data-${CSS_PREFIX}layout-fallback]`)) continue;
               const rect = el.getBoundingClientRect?.();
               if (!rect?.width || !rect?.height) continue;
               const hasUntranslated = !el.hasAttribute?.(`data-${CSS_PREFIX}id`) ||
                 Boolean(el.querySelector?.(`[data-${CSS_PREFIX}state="discovered"]`));
               if (!hasUntranslated) continue;
               this._attrScanCooldown.set(el, nowTs);
+            } else if (el.closest?.(SegmentCollector.OWN_SELECTOR + ',[hidden],[aria-hidden="true"]')) {
+              continue;
             }
             this._pendingDirtyRoots.add(el);
             for (const id of (el.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean)) {
@@ -1608,6 +1753,7 @@
           } else if (mutation.type === 'characterData') {
             const parent = mutation.target.parentElement;
             if (parent) {
+              if (SegmentCollector.observeLiveChange(parent, mutation.oldValue, mutation.target.nodeValue)) continue;
               const origHost = parent.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) ? parent : parent.closest?.(`[data-${CSS_PREFIX}orig-text]`);
               const fbHost = parent.hasAttribute?.(`data-${CSS_PREFIX}layout-fallback`) ? parent : parent.closest?.(`[data-${CSS_PREFIX}layout-fallback]`);
               if (fbHost || parent.closest?.(SegmentCollector.OWN_SELECTOR)) {
@@ -1637,6 +1783,7 @@
       this._mutationObserver.observe(document, {
         childList: true,
         characterData: true,
+        characterDataOldValue: true,
         attributes: true,
         attributeFilter: ['hidden', 'aria-hidden', 'aria-expanded', 'open', 'class', 'style'],
         subtree: true,
@@ -1712,6 +1859,7 @@
         RequestQueue.resolveInstantSegments();
       }
 
+      this.refreshPrioritiesOnScroll();
       if (allNewIds.length > 0 && this._onNewSegments) {
         this._onNewSegments(allNewIds);
       }
@@ -1742,7 +1890,7 @@
       const background = [];
       const deferLargePage = State.settings?.conserveLargePages !== false && SegmentCollector.segments.size >= 600;
       const allowBg = Boolean(State.settings?.translateBackground) && !deferLargePage;
-      const isHiddenTab = typeof document !== 'undefined' && Boolean(document.hidden) && (State.settings?.pauseBackgroundInHiddenTab !== false);
+      const isHiddenTab = isPageHidden() && State.settings?.pauseBackgroundInHiddenTab !== false;
       if (isHiddenTab) return [];
 
       for (const [id, seg] of SegmentCollector.segments) {
@@ -1758,23 +1906,30 @@
         }
       }
 
-      if (visible.length > 1) {
-        visible.sort((a, b) => this._getVisualSortRank(a) - this._getVisualSortRank(b));
-      }
-      if (prefetch.length > 1) {
-        prefetch.sort((a, b) => this._getVisualSortRank(a) - this._getVisualSortRank(b));
-      }
-      if (background.length > 1) {
-        background.sort((a, b) => this._getVisualSortRank(a) - this._getVisualSortRank(b));
-      }
+      const sortByRank = (arr) => {
+        if (arr.length <= 1) return;
+        const ranks = new Map();
+        for (const seg of arr) ranks.set(seg.id, this._getVisualSortRank(seg));
+        arr.sort((a, b) => ranks.get(a.id) - ranks.get(b.id));
+      };
+      sortByRank(visible);
+      sortByRank(prefetch);
+      sortByRank(background);
 
       return [...visible, ...prefetch, ...background];
     },
 
     destroy() {
-      if (this._viewportObserver) this._viewportObserver.disconnect();
-      if (this._prefetchObserver) this._prefetchObserver.disconnect();
-      if (this._mutationObserver) this._mutationObserver.disconnect();
+      if (this._viewportObserver) { this._viewportObserver.disconnect(); this._viewportObserver = null; }
+      if (this._prefetchObserver) { this._prefetchObserver.disconnect(); this._prefetchObserver = null; }
+      if (this._mutationObserver) { this._mutationObserver.disconnect(); this._mutationObserver = null; }
+      if (this._revealListenersBound && this._revealHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        for (const type of ['pointerover', 'focusin', 'click', 'toggle']) {
+          document.removeEventListener(type, this._revealHandler, true);
+        }
+        this._revealListenersBound = false;
+        this._revealHandler = null;
+      }
       this._visibleIds.clear();
       this._prefetchIds.clear();
       this._pendingDirtyRoots.clear();
@@ -1789,6 +1944,58 @@
   // ============================================================
 
   const Glossary = {
+    _navigationLabels: new Map([
+      ['事業内容', 'Услуги'],
+      ['実績・お客様の声', 'Проекты и отзывы'],
+      ['会社紹介', 'О компании'],
+      ['コラム', 'Статьи'],
+      ['選ばれる理由', 'Почему мы'],
+      ['他社との違い', 'Наши отличия'],
+      ['こんな方に', 'Кому подойдёт'],
+      ['公式サイト', 'Сайт'],
+      ['LINEで無料相談', 'Консультация в LINE'],
+      ['不動産売却・査定', 'Продажа и оценка жилья'],
+      ['不動産購入・物件探し', 'Покупка и подбор жилья'],
+      ['相続・空き家のご相談', 'Наследство и пустующие дома'],
+      ['賃貸・お部屋探し', 'Аренда и поиск жилья'],
+      ['代表直通', 'Напрямую руководителю'],
+    ]),
+
+    _reviewedHousing: new Map([
+      ['入居可能予定', 'Планируемая дата заселения'],
+      ['内見予約・入居申込', 'Запись на просмотр и заявка на аренду'],
+      ['内見予約', 'Записаться на просмотр'],
+      ['入居申込', 'Подать заявку на аренду'],
+      ['内見は30分単位・担当者の確認で確定。申込書はメールでお送りします',
+        'Время просмотра можно выбрать с шагом 30 минут. Запись подтвердит сотрудник. Бланк заявки пришлём по электронной почте.'],
+      ['入居日を除いた目安', 'Предварительная сумма без учёта даты заселения'],
+      ['入居日を選ぶと日割・翌月分まで計算します',
+        'Выберите дату заселения, чтобы рассчитать плату за оставшиеся дни месяца и за следующий месяц.'],
+      ['空室確認・内見予約・初期費用など、お気軽にお問い合わせください。',
+        'Свяжитесь с нами, чтобы узнать, свободна ли квартира, записаться на просмотр или уточнить расходы при заселении.'],
+      ['駅・路線・住所・物件名で探す', 'Поиск по станции, линии, адресу или названию объекта'],
+      ['この内訳で相談する', 'Обсудить этот расчёт'],
+      ['お部屋の近隣に駐車場があるか聞いてみる', 'Узнать о парковке рядом'],
+      ['内見可能日を聞いてみる', 'Узнать, когда можно посмотреть квартиру'],
+      ['工事不要のWi-Fi', 'Wi-Fi без монтажных работ'],
+      ['申込から鍵の受け取りまで', 'От подачи заявки до получения ключей'],
+    ]),
+
+    reviewed(text, role) {
+      const normalized = text.normalize('NFKC').replace(/\s+/g, '');
+      if (role === 'heading') {
+        if (normalized === '内見予約') return 'Запись на просмотр';
+        if (normalized === '入居申込') return 'Заявка на аренду';
+      }
+      if (role === 'table-cell' && normalized === '媒介') return 'Через посредника';
+      if (role === 'table-cell' && normalized === 'なし') return 'Нет';
+      const literal = this._reviewedHousing.get(normalized);
+      if (literal) return literal;
+      const excluded = /^要確認(\d+)件\(合計に含まない\)$/.exec(normalized);
+      if (excluded) return `Требуют уточнения (${excluded[1]}). В итог не включены.`;
+      return null;
+    },
+
     _entries: new Map([
       // Exact labels from the rental-property category cards; no request is needed.
       ['2人以上入居可能', 'Можно жить вдвоём и более'],
@@ -1799,6 +2006,7 @@
       ['古民家', 'Традиционный старый дом'],
       ['動画付き', 'С видео'],
       ['初期費用10万円以下', 'Начальные расходы до 100 000 ¥'],
+      ['間取図を見る', 'Посмотреть планировку'],
       ['即入居可', 'Можно заселиться сразу'],
       ['お風呂自慢', 'Комфортная ванная'],
       ['楽器相談', 'Музыкальные инструменты по согласованию'],
@@ -2059,6 +2267,25 @@
       ['オーナーログイン', 'Вход (владельцам)'],
     ]),
 
+    formatRentWithFee(text) {
+      const amount = String.raw`(?:\d+(?:\.\d+)?万円|(?:\d{1,3}(?:,\d{3})+|\d+)円)`;
+      const input = text.normalize('NFKC').replace(/\s+/g, '').replace(/\(([^()]*)\)$/, '$1');
+      const match = new RegExp(
+        `^(?:(?:家賃|賃料):?)?(${amount})(管理費・共益費|管理費等|管理費|共益費):?(${amount})$`
+      ).exec(input);
+      if (!match) return null;
+      const rent = this.formatYenAmount(match[1]);
+      const fee = this.formatYenAmount(match[3]);
+      if (!rent || !fee) return null;
+      const labels = {
+        '管理費': 'Обслуживание',
+        '管理費等': 'Обслуживание и прочие сборы',
+        '共益費': 'Содержание общих зон',
+        '管理費・共益費': 'Обслуживание и содержание общих зон',
+      };
+      return `Аренда — ${rent}. ${labels[match[2]]} — ${fee}`;
+    },
+
     WEEKDAY_SHORT: {
       '日': 'Вс', '月': 'Пн', '火': 'Вт', '水': 'Ср', '木': 'Чт', '金': 'Пт', '土': 'Сб',
     },
@@ -2084,7 +2311,7 @@
       if (!text || typeof text !== 'string') return null;
       const nfkc = text.normalize('NFKC').trim();
       const compact = nfkc.replace(/\s+/g, '');
-      const normalized = compact.replace(/[:：]$/, () => ':');
+      const normalized = compact.replace(/[:：]$/, m => ':');
       if (normalized === '表示切替:' || normalized === '表示切替') return normalized.endsWith(':') ? 'Вид:' : 'Вид';
       const mapped = this._entries ? (this._entries.get(compact) || this._entries.get(nfkc)) : null;
       if (mapped) return mapped;
@@ -2232,7 +2459,7 @@
       ['北千住', 'Кита-Сэндзю'], ['錦糸町', 'Кинситё'], ['両国', 'Рёгоку'],
       ['浅草', 'Асакуса'], ['押上', 'Осиагэ'], ['門前仲町', 'Мондзэн-Накатё'],
       ['豊洲', 'Тоёсу'], ['月島', 'Цукисима'], ['銀座', 'Гиндза'],
-      ['日本橋', 'Нихоombаси'], ['大手町', 'Отэмати'], ['飯田橋', 'Иидабаси'],
+      ['日本橋', 'Нихомбаси'], ['大手町', 'Отэмати'], ['飯田橋', 'Иидабаси'],
       ['市ケ谷', 'Итигая'], ['四ツ谷', 'Ёцуя'], ['御茶ノ水', 'Отяномидзу'],
       ['水道橋', 'Суйдобаси'], ['後楽園', 'Коракуэн'], ['茗荷谷', 'Мёгадани'],
       ['護国寺', 'Гококудзи'], ['江戸川橋', 'Эдогавабаси'], ['神楽坂', 'Кагурадзака'],
@@ -2580,22 +2807,6 @@
       }
 
       return null;
-    },
-
-    translateBatch(segments) {
-      const hits = new Map();
-      const remaining = [];
-
-      for (const seg of segments) {
-        const translation = this.lookup(seg.sourceText);
-        if (translation) {
-          hits.set(seg.id, translation);
-          continue;
-        }
-        remaining.push(seg);
-      }
-
-      return { hits, remaining };
     },
   };
 
@@ -3067,16 +3278,22 @@
     general: `Профиль страницы: общий сайт / новости / сервисы. Переводи естественным русским языком, соблюдая стиль меню, заголовков и статей; 件 — результатов/шт.`,
   };
 
+  const CONTEXT_PROMPT = `Поля могут относиться к разным разделам. Для каждого поля используй его context и соседние поля с тем же group. Сохрани различие между действием кнопки, состоянием и результатом действия. Кнопки формулируй коротким русским глаголом или лаконичной подписью. Короткие пункты меню переводи как естественные подписи («Услуги», «Контакты», «О компании»). Не переноси факты и числа соседних полей в перевод текущего поля. Название раздела в context используй только как справку.`;
+
+  const CONTEXT_REAL_ESTATE_ADDON = ` 家具家電付き — с мебелью и бытовой техникой. 4万円台 — диапазон от 40 до менее чем 50 тысяч иен. 内見 — просмотр жилья. 空室 — свободная квартира. 日割 — пропорциональная плата за часть месяца. 概算・目安 рядом с суммой — предварительная оценка.`;
+
   const GeminiClient = {
     _thinkingUnsupportedModels: new Set(),
     _unavailableModels: new Set(),
     _reasoningUnsupportedModels: new Set(),
     _groqAvailableModels: null,
 
-    getSystemPrompt() {
+    getSystemPrompt(contextual = false) {
       const profile = (typeof State !== 'undefined' && State.pageProfile) || 'general';
       const profilePrompt = PROFILE_PROMPTS[profile] || PROFILE_PROMPTS.general;
-      return `${SYSTEM_PROMPT}\n${profilePrompt}`;
+      if (!contextual) return `${SYSTEM_PROMPT}\n${profilePrompt}`;
+      const extraContext = profile === 'real_estate' ? CONTEXT_REAL_ESTATE_ADDON : '';
+      return `${SYSTEM_PROMPT}\n${profilePrompt}\n${CONTEXT_PROMPT}${extraContext}\nПоля field и context содержат японский контекст. Переводи только text каждого элемента. Не объединяй название кнопки со значением поля. Сохраняй отдельные суммы и их назначение.`;
     },
 
     isGroqModel(model, apiKey) {
@@ -3132,6 +3349,9 @@
         id: seg.id,
         text: seg.sourceText,
         role: seg.role || 'text',
+        ...(seg.contextHint ? { context: seg.contextHint } : {}),
+        ...(seg.contextGroup ? { group: seg.contextGroup } : {}),
+        ...(options.contextual && Object.keys(seg.fieldContext || {}).length ? { field: seg.fieldContext } : {}),
       }));
 
       const hostname = (typeof location !== 'undefined' && location.hostname) ? location.hostname : 'athome.jp';
@@ -3186,7 +3406,7 @@
           parts: [{ text: userMessage }],
         }],
         systemInstruction: {
-          parts: [{ text: this.getSystemPrompt() }],
+          parts: [{ text: this.getSystemPrompt(Boolean(options.contextual)) }],
         },
         generationConfig,
       };
@@ -3198,6 +3418,9 @@
         id: seg.id,
         text: seg.sourceText,
         role: seg.role || 'text',
+        ...(seg.contextHint ? { context: seg.contextHint } : {}),
+        ...(seg.contextGroup ? { group: seg.contextGroup } : {}),
+        ...(options.contextual && Object.keys(seg.fieldContext || {}).length ? { field: seg.fieldContext } : {}),
       }));
 
       const hostname = (typeof location !== 'undefined' && location.hostname) ? location.hostname : '';
@@ -3479,16 +3702,6 @@
     },
 
     /**
-     * Formats a batch of segments into the ultra-compact line-delimited protocol `[u001] Текст`
-     * (~35-45% fewer tokens than full JSON objects and immune to JSON syntax truncation).
-     */
-    formatCompactLineBatch(segments) {
-      return (segments || [])
-        .map(s => `[${s.id}] ${(s.sourceText || '').replace(/[\r\n]+/g, ' ').trim()}`)
-        .join('\n');
-    },
-
-    /**
      * Multi-Format & Salvage Parser (v2.0.0 Stage 3):
      * Supports:
      * 1. Compact Line-Delimited Format: `[u001] Перевод` or `u001: Перевод` or `u001 | Перевод`
@@ -3616,8 +3829,8 @@
               );
               if (candidates.length > 0) {
                 currentGroqModel = candidates[0];
-                groqPayload = this.buildGroqPayload(segments, currentGroqModel);
-                resp = await this._requestGroq(activeKey, groqPayload);
+                groqPayload = this.buildGroqPayload(segments, currentGroqModel, payloadOpts);
+                resp = await this._requestGroq(activeKey, groqPayload, meta.timeoutMs);
                 if (resp.status >= 200 && resp.status < 300 && settings) {
                   settings.model = 'groq:' + currentGroqModel;
                 }
@@ -3629,7 +3842,7 @@
           // If Groq rejected JSON generation with HTTP 400 (`Failed to generate JSON`) and salvage found 0 items, retry once without strict json_object mode
           if (!parsed.success && resp.status === 400 && /failed to generate json|json_validate_failed/i.test(parsed.error || '')) {
             groqPayload = this.buildGroqPayload(segments, currentGroqModel, { ...payloadOpts, omitJsonObjectFormat: true });
-            resp = await this._requestGroq(activeKey, groqPayload);
+            resp = await this._requestGroq(activeKey, groqPayload, meta.timeoutMs);
             parsed = this._parseGroqResponse(resp, segments);
           }
 
@@ -3665,10 +3878,10 @@
 
       // === Route B: Google Gemini API ===
       const url = GEMINI_BASE_URL + encodeURIComponent(primaryModel) + ':generateContent';
-      const payload = this.buildPayload(segments, settings);
+      const payload = this.buildPayload(segments, settings, { contextual: meta.contextual });
 
       try {
-        let response = await this._request(url, activeKey, payload);
+        let response = await this._request(url, activeKey, payload, meta.timeoutMs);
 
         // 1. If HTTP 400 on thinkingConfig, disable thinkingConfig for this model in this session
         if (response.status === 400 && payload.generationConfig?.thinkingConfig) {
@@ -3686,7 +3899,7 @@
 
           const tRetry = Date.now();
           const fallbackPayload = this.buildPayload(segments, settings, { contextual: meta.contextual, omitThinkingConfig: true });
-          response = await this._request(url, activeKey, fallbackPayload);
+          response = await this._request(url, activeKey, fallbackPayload, meta.timeoutMs);
           const parsedRetry = this._parseResponse(response, segments);
           Telemetry.recordApiCall({
             wave: (meta.wave || 'batch') + '-no-thinking',
@@ -3731,10 +3944,23 @@
             });
 
             const fallbackUrl = GEMINI_BASE_URL + encodeURIComponent(fallbackModel) + ':generateContent';
-            const fallbackPayload = this.buildPayload(segments, settings, { modelOverride: fallbackModel });
+            const fallbackPayload = this.buildPayload(segments, settings, {
+              modelOverride: fallbackModel,
+              contextual: meta.contextual,
+            });
 
             const tFallback = Date.now();
-            const fallbackResp = await this._request(fallbackUrl, activeKey, fallbackPayload);
+            let fallbackResp = await this._request(fallbackUrl, activeKey, fallbackPayload, meta.timeoutMs);
+
+            if (fallbackResp.status === 400 && fallbackPayload.generationConfig?.thinkingConfig) {
+              this._thinkingUnsupportedModels.add(fallbackModel.toLowerCase());
+              const noThinkFallbackPayload = this.buildPayload(segments, settings, {
+                modelOverride: fallbackModel,
+                contextual: meta.contextual,
+                omitThinkingConfig: true,
+              });
+              fallbackResp = await this._request(fallbackUrl, activeKey, noThinkFallbackPayload, meta.timeoutMs);
+            }
 
             if (fallbackResp.status === 404 || fallbackResp.status === 400 || fallbackResp.status === 403) {
               this._unavailableModels.add(fallbackModel.toLowerCase());
@@ -5243,15 +5469,26 @@
     _delegatedEventsBound: false,
     /** @type {WeakMap<Element, Array<{node: Node, orig: string}>>} */
     _origTextNodes: new WeakMap(),
+    /** @type {WeakMap<Element, Element>} */
+    _fitControls: new WeakMap(),
+
+    _getFitControl(el) {
+      if (!el) return null;
+      const sel = 'button,a,label,[role="button"],[role="tab"],[role="menuitem"]';
+      if (el.matches?.(sel)) return el;
+      const host = el.closest?.(sel);
+      if (!host || host === el) return null;
+      if (host.tagName === 'A') {
+        const rect = host.getBoundingClientRect?.();
+        if (host.querySelector?.('img,picture,figure') || (rect?.height > 90)) return null;
+      }
+      return host;
+    },
 
     installStyles() {
       const css = `
         /* === 1. Universal Russian Typography Reset (Fixes full-width CJK glyph spacing on all JP sites) === */
-        [data-${CSS_PREFIX}state="translated"]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]):not([class*="icon"]):not([class*="fa"]):not(i):not(svg),
-        [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]):not([class*="icon"]):not([class*="fa"]):not(i):not(svg),
-        [data-${CSS_PREFIX}mode="translation"]:not([class*="icon"]):not([class*="fa"]):not(i):not(svg),
-        [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]) *:not([class*="icon"]):not([class*="fa"]):not(i):not(svg):not(.material-icons):not(.glyphicon),
-        [data-${CSS_PREFIX}mode="translation"] *:not([class*="icon"]):not([class*="fa"]):not(i):not(svg):not(.material-icons):not(.glyphicon),
+        [data-${CSS_PREFIX}replacement]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
         label[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
         select:has(> option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"])),
         option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]),
@@ -5273,18 +5510,12 @@
           text-align-last: auto !important;
         }
 
-        :is(p,div,blockquote,dd,span,li)[data-${CSS_PREFIX}justify-reset="1"] {
-          text-align: start !important;
-          text-align-last: start !important;
+        :is(button, a, label, dt, dd, td, th, li, p)[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]) {
+          letter-spacing: 0 !important;
+          word-spacing: normal !important;
+          font-variant-east-asian: normal !important;
         }
 
-        /* Keep buttons and header links with long Russian text from overflowing or overlapping logos */
-        a[data-${CSS_PREFIX}orig-text],
-        button[data-${CSS_PREFIX}orig-text],
-        label[data-${CSS_PREFIX}orig-text] {
-          max-width: 100%;
-          box-sizing: border-box;
-        }
 
         [data-jrt-flow-field],
         [data-jrt-flow-field] [data-jrt-replacement] {
@@ -5300,6 +5531,9 @@
           overflow-wrap: break-word !important;
         }
         [data-jrt-compact-nav] { font-size: max(12px, 0.86em) !important; }
+        [data-jrt-flow-field][data-jrt-flow-small] {
+          font-size: 0.92em !important;
+        }
 
         /* Progressive Layout Fitting Cascade (v2.1.4 — universal, domain-agnostic) */
         [data-jrt-fit~="wrap"],
@@ -5309,12 +5543,17 @@
           word-break: normal !important;
           line-height: 1.15 !important;
         }
-        :is(button, a, label, [role="button"], [role="tab"], [role="menuitem"])[data-jrt-fit~="wrap"] {
+        :is(button, a, label, [role="button"], [role="tab"], [role="menuitem"])[data-jrt-fit~="wrap"],
+        [data-jrt-fit-host="1"] {
           max-width: var(--jrt-fit-max-w, 100%) !important;
           min-width: 0 !important;
           height: auto !important;
           flex-shrink: 1 !important;
           box-sizing: border-box !important;
+        }
+        [data-jrt-fit-host="1"] {
+          white-space: normal !important;
+          overflow: hidden !important;
         }
         [data-jrt-fit~="shrink-1"],
         [data-jrt-fit~="shrink-1"] [data-jrt-replacement] {
@@ -5342,6 +5581,24 @@
           text-overflow: ellipsis !important;
           white-space: nowrap !important;
           line-height: 1.15 !important;
+        }
+
+        :is(p,div,blockquote,dd)[data-jrt-prose][data-jrt-replacement] {
+          letter-spacing: normal !important;
+          word-spacing: normal !important;
+        }
+
+        :is(p,div,blockquote,dd,span,li)[data-${CSS_PREFIX}justify-reset="1"] {
+          text-align: start !important;
+          text-align-last: start !important;
+        }
+
+        /* Keep buttons and header links with long Russian text from overflowing or overlapping logos */
+        a[data-${CSS_PREFIX}orig-text],
+        button[data-${CSS_PREFIX}orig-text],
+        label[data-${CSS_PREFIX}orig-text] {
+          max-width: 100%;
+          box-sizing: border-box;
         }
 
         header a[data-${CSS_PREFIX}orig-text],
@@ -5465,11 +5722,37 @@
       this._delegatedEventsBound = true;
 
       document.addEventListener('click', (e) => {
-        if (e.altKey) {
+        if (e.altKey || UI.pickRefinement || UI.pickForget || UI.pickSource) {
           const translatedEl = e.target?.closest?.(`[data-${CSS_PREFIX}state="translated"]`);
           if (translatedEl && typeof RequestQueue !== 'undefined' && typeof RequestQueue.retranslateSegment === 'function') {
+            const forget = UI.pickForget;
+            const inspect = UI.pickSource;
+            UI.pickSource = false;
+            UI.pickForget = false;
+            UI.pickRefinement = false;
             e.preventDefault?.();
-            RequestQueue.retranslateSegment(translatedEl);
+            if (inspect) {
+              const provider = translatedEl.getAttribute('data-jrt-provider');
+              const label = {
+                'cache-gemini': 'Gemini из памяти', 'gemini': 'Gemini', 'cache-groq': 'GroqCloud из памяти', 'groq': 'GroqCloud',
+                'cache-azure': 'Черновик Azure из памяти', 'azure': 'Черновик Azure',
+                'glossary': 'Словарь', 'llm': 'Ранее сохранённый или ручной перевод'
+              };
+              UI.openPanel();
+              const source = label[provider] || 'Источник не определён';
+              const seg = SegmentCollector.segments.get(translatedEl.getAttribute(`data-${CSS_PREFIX}id`));
+              UI.updateStatusBar(translatedEl.hasAttribute('data-jrt-layout-fallback') && seg?.translation
+                ? source + ' — ' + seg.translation : source, 'normal');
+            } else if (forget) {
+              const seg = [...SegmentCollector.segments.values()].find(s => s.element === translatedEl);
+              if (seg) {
+                seg.autoRefined = true;
+                const selected = State.settings.model;
+                const model = seg.refinementScope && !selected.startsWith('gemini-') ? DEFAULT_SETTINGS.model : selected;
+                TranslationCache.forget(seg.sourceText, model, seg.role, seg.refinementScope).then(() =>
+                  UI.updateStatusBar('Перевод удалён из памяти', 'normal'));
+              }
+            } else RequestQueue.retranslateSegment(translatedEl);
             return;
           }
         }
@@ -5499,10 +5782,15 @@
             if (node.nodeType === 1) {
               if (node !== el && node.hasAttribute?.(`data-${CSS_PREFIX}id`)) return 2;
               if (node.hidden || node.getAttribute('aria-hidden') === 'true') return 2;
+              if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+                const style = window.getComputedStyle(node);
+                if (style.display === 'none' || style.visibility === 'hidden') return 2;
+              }
               return 3;
             }
             const p = node.parentElement;
             if (!p || p.closest?.(SegmentCollector.OWN_SELECTOR)) return 2;
+            if (/^(TD|TH)$/.test(el.tagName) && p.closest?.(SegmentCollector.CELL_CONTROL_SELECTOR)) return 2;
             const pt = p.tagName.toUpperCase();
             if (pt === 'RT' || pt === 'RP' || pt === 'SCRIPT' || pt === 'STYLE') return 2;
             if (p.classList?.contains(`${CSS_PREFIX}translation`) || p.classList?.contains(`${CSS_PREFIX}tooltip`)) return 2;
@@ -5523,22 +5811,27 @@
 
     _restoreOriginalTextNodes(el, preserveSiteText = false) {
       if (!el) return;
-      if (typeof LayoutSafety !== 'undefined') {
-        if (typeof LayoutSafety.restoreElementFit === 'function') LayoutSafety.restoreElementFit(el);
-        if (typeof LayoutSafety.restoreFallback === 'function') LayoutSafety.restoreFallback(el);
-      }
-      el.removeAttribute?.('data-jrt-flow-field');
-      el.removeAttribute?.('data-jrt-compact-nav');
-      el.removeAttribute?.('data-jrt-flow-small');
-      el.removeAttribute?.('data-jrt-fit');
+      LayoutSafety.restoreFallback(el);
+      el.removeAttribute('data-jrt-flow-field');
+      el.removeAttribute('data-jrt-compact-nav');
+      el.removeAttribute('data-jrt-flow-small');
+      el.removeAttribute('data-jrt-fit');
       el.style?.removeProperty?.('--jrt-fit-max-w');
-      el.removeAttribute?.(`data-${CSS_PREFIX}justify-reset`);
-      el.removeAttribute?.(`data-${CSS_PREFIX}replacement`);
+      const fitCtrl = this._fitControls.get(el);
+      if (fitCtrl && fitCtrl !== el) {
+        fitCtrl.removeAttribute?.('data-jrt-fit-host');
+        fitCtrl.style?.removeProperty?.('--jrt-fit-max-w');
+      }
+      this._fitControls.delete(el);
+      el.removeAttribute(`data-${CSS_PREFIX}justify-reset`);
+      el.removeAttribute(`data-${CSS_PREFIX}replacement`);
       const saved = this._origTextNodes.get(el);
       if (saved && saved.length > 0) {
         for (const item of saved) {
           if (!item.node) continue;
-          item.node.parentElement?.removeAttribute?.(`data-${CSS_PREFIX}replacement`);
+          item.proseCopy?.remove();
+          item.proseCopy = null;
+          item.node.parentElement?.removeAttribute(`data-${CSS_PREFIX}replacement`);
           if (!preserveSiteText || item.node.nodeValue === item.rendered) {
             if (item.node.nodeValue !== item.orig) item.node.nodeValue = item.orig;
           }
@@ -5574,7 +5867,7 @@
       // Replace all non-empty text nodes EXCEPT standalone decorative arrow/icon spans (`>`, `›`, `→`, `▸`, emoji icons)
       const replaceableNodes = saved.filter(item => {
         const t = (item.orig || '').trim();
-        if (!t) return false;
+        if (!t || /^[\uE000-\uF8FF]+$/u.test(t)) return false;
         const isDecorativeArrowOrIcon = (item.node.parentElement !== el) &&
           (/^([>›»→▸▹▶▼▾⌄+＋×•]|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}])+$/u.test(t) || t === '&gt;');
         return !isDecorativeArrowOrIcon;
@@ -5586,21 +5879,45 @@
           item.node.parentElement === el && /[\u3040-\u30FF\uFF66-\uFF9F\u4E00-\u9FFF]/.test(item.orig)
         ) || replaceableNodes[0];
 
+        const leadSpace = /^\s+/.test(directMainNode.orig) ? ' ' : '';
+        const trailSpace = /\s+$/.test(directMainNode.orig) ? ' ' : '';
+        directMainNode.node.parentElement?.setAttribute(`data-${CSS_PREFIX}replacement`, '1');
+        const replacement = `${leadSpace}${segment.translation}${trailSpace}`;
         const elAlign = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
           ? (window.getComputedStyle(el)?.textAlign || '') : '';
         if (/^justify/.test(elAlign)) {
           el.setAttribute(`data-${CSS_PREFIX}justify-reset`, '1');
         }
-        const leadSpace = /^\s+/.test(directMainNode.orig) ? ' ' : '';
-        const trailSpace = /\s+$/.test(directMainNode.orig) ? ' ' : '';
-        directMainNode.node.parentElement?.setAttribute?.(`data-${CSS_PREFIX}replacement`, '1');
-        directMainNode.rendered = `${leadSpace}${segment.translation}${trailSpace}`;
+        const isProse = (LayoutSafety.isFlowProse(el) ||
+          (segment.sourceText.length >= 60 && el.tagName === 'DIV')) &&
+          directMainNode.node.parentElement === el &&
+          !el.closest?.('a,button,label,summary,[role="button"],[role="link"],header,nav,form,aside') &&
+          !el.querySelector?.('a,button,input,select,textarea,[role="button"],[role="link"]');
+        if (isProse && directMainNode.node.parentElement && typeof directMainNode.node.before === 'function' && el.ownerDocument?.createElement) {
+          let copy = directMainNode.proseCopy;
+          if (!copy?.isConnected) {
+            copy = el.ownerDocument.createElement('span');
+            copy.setAttribute('data-jrt-own', '1');
+            copy.setAttribute('data-jrt-prose-copy', '1');
+            copy.setAttribute('lang', 'ru');
+            this._styleRussianProse(copy, elAlign);
+            directMainNode.node.before(copy);
+            directMainNode.proseCopy = copy;
+          } else {
+            this._styleRussianProse(copy, elAlign);
+          }
+          copy.textContent = this._normalizeRussianProse(replacement);
+          this._limitLongHeading(el, copy, segment.translation);
+          directMainNode.rendered = '';
+        } else {
+          directMainNode.rendered = replacement;
+        }
         directMainNode.node.nodeValue = directMainNode.rendered;
 
         for (const item of replaceableNodes) {
           if (item !== directMainNode) {
             item.rendered = '';
-            item.node.nodeValue = '';
+            item.node.nodeValue = item.rendered;
             const pe = item.node.parentElement;
             if (pe && pe !== el && (pe.tagName === 'SUP' || pe.tagName === 'SUB' || pe.tagName === 'BR')) {
               if (pe.style) pe.style.display = 'none';
@@ -5618,12 +5935,10 @@
           }
         }
       } else if (!el.children || el.children.length === 0) {
+        el.setAttribute(`data-${CSS_PREFIX}replacement`, '1');
         el.textContent = segment.translation;
       }
 
-      if (typeof LayoutSafety !== 'undefined' && typeof LayoutSafety.fitTranslatedElement === 'function') {
-        LayoutSafety.fitTranslatedElement(el);
-      }
     },
 
     _resolveProvenanceSrc(segment) {
@@ -5638,6 +5953,8 @@
       if (!segment.translation) return;
 
       const el = segment.element;
+      if (el.closest?.(SegmentCollector.LIVE_SELECTOR) || el.querySelector?.(SegmentCollector.LIVE_SELECTOR)) return;
+      if (segment.sourceText.length >= 60) el.setAttribute('data-jrt-prose', '1');
       const tag = (el.tagName || '').toUpperCase();
 
       el.removeAttribute(`data-${CSS_PREFIX}queued`);
@@ -5649,6 +5966,11 @@
 
       const srcAttr = this._resolveProvenanceSrc(segment);
       el.setAttribute(`data-${CSS_PREFIX}src`, srcAttr);
+      const provider = segment.resolvedVia === 'cache-context' ? 'cache-' + (segment.refinementProvider || 'gemini')
+        : segment.resolvedVia === 'gemini-auto' ? (segment.refinementProvider || 'gemini')
+        : segment.resolvedVia === 'cache-nmt' ? 'cache-azure'
+        : srcAttr === 'nmt' ? 'azure' : srcAttr;
+      el.setAttribute(`data-${CSS_PREFIX}provider`, provider);
 
       if (segment.numericWarn) {
         el.setAttribute(`data-${CSS_PREFIX}warn`, '1');
@@ -5683,6 +6005,7 @@
     _renderInputPlaceholder(el, segment) {
       const displayMode = State.settings?.displayMode || 'bilingual';
       const type = (el.getAttribute('type') || 'text').toLowerCase();
+
       if (displayMode === 'original') {
         el.setAttribute(`data-${CSS_PREFIX}mode`, 'original');
       } else {
@@ -5744,6 +6067,7 @@
     },
 
     _chooseMode(el, segment) {
+      if (LayoutSafety.compactTableLabel(el, segment.sourceText)) return 'replace';
       if (LayoutSafety.isConstrainedCardText(el)) return 'replace';
       if (typeof LayoutSafety !== 'undefined') {
         const safeMode = LayoutSafety.enforceSafeDisplay(el, segment);
@@ -5783,11 +6107,45 @@
         container.className = `${CSS_PREFIX}translation`;
         container.textContent = segment.translation;
       }
-      if (segment.sourceText.length >= 60 && !el.closest?.('header,nav,form,aside,a,button,label') &&
-          typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' &&
-          /^justify/.test(window.getComputedStyle(el)?.textAlign || '')) {
-        el.setAttribute(`data-${CSS_PREFIX}justify-reset`, '1');
+      if (segment.sourceText.length >= 60 && !el.closest?.('header,nav,form,aside,a,button,label')) {
+        const elAlign = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+          ? (window.getComputedStyle(el)?.textAlign || '') : '';
+        container.textContent = this._normalizeRussianProse(segment.translation);
+        this._styleRussianProse(container, elAlign);
       }
+      this._limitLongHeading(el, container, segment.translation);
+    },
+
+    _limitLongHeading(el, copy, fullText) {
+      if (!copy?.style?.setProperty || !el.matches?.('h1,h2,h3,h4,h5,h6,[role="heading"]') || fullText.length < 140) return;
+      copy.style.setProperty('display', '-webkit-box', 'important');
+      copy.style.setProperty('-webkit-box-orient', 'vertical', 'important');
+      copy.style.setProperty('-webkit-line-clamp', '3', 'important');
+      copy.style.setProperty('overflow', 'hidden', 'important');
+      copy.title = fullText;
+    },
+
+    _normalizeRussianProse(text) {
+      return text.replace(/[А-Яа-яЁё](?:[\u2006\u2009\u200A\u200B][А-Яа-яЁё]){3,}/g,
+        word => word.replace(/[\u2006\u2009\u200A\u200B]/g, ''));
+    },
+
+    _styleRussianProse(el, origAlign = '') {
+      if (!el?.style?.setProperty) return;
+      const styles = {
+        display: 'block',
+        'text-justify': 'none', 'letter-spacing': 'normal', 'word-spacing': 'normal',
+        'font-family': 'Arial, "Helvetica Neue", sans-serif',
+        'font-variant': 'normal', 'font-variant-east-asian': 'normal',
+        'font-feature-settings': '"fwid" 0', 'font-stretch': 'normal', 'text-transform': 'none',
+        'text-autospace': 'no-autospace',
+        'white-space': 'normal', 'word-break': 'normal', 'overflow-wrap': 'break-word',
+      };
+      if (/^justify/.test(origAlign || '')) {
+        styles['text-align'] = 'start';
+        styles['text-align-last'] = 'start';
+      }
+      for (const [property, value] of Object.entries(styles)) el.style.setProperty(property, value, 'important');
     },
 
     _renderCompact(el, segment) {
@@ -5831,10 +6189,186 @@
       return text.replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥');
     },
 
-    _setFit(el, fit) {
+    _setFit(el, fit, fitControl = null) {
       if (!el) return;
       if (fit) el.setAttribute('data-jrt-fit', fit);
       else el.removeAttribute('data-jrt-fit');
+      if (fitControl && fitControl !== el) {
+        if (fit) fitControl.setAttribute('data-jrt-fit-host', '1');
+        else fitControl.removeAttribute('data-jrt-fit-host');
+      }
+    },
+
+    renderBatch(segments) {
+      if (!Array.isArray(segments) || segments.length === 0) return;
+      if (segments.length === 1 || IS_NODE_TEST) {
+        for (const seg of segments) this.render(seg);
+        return;
+      }
+      const displayMode = State.settings?.displayMode || 'bilingual';
+      const regular = [];
+      for (const segment of segments) {
+        if (!segment?.element || segment.element.isConnected === false || !segment.translation) continue;
+        const el = segment.element;
+        if (el.closest?.(SegmentCollector.LIVE_SELECTOR) || el.querySelector?.(SegmentCollector.LIVE_SELECTOR)) continue;
+        const tag = (el.tagName || '').toUpperCase();
+        if (tag === 'OPTION' || tag === 'OPTGROUP' || tag === 'INPUT' || displayMode === 'original') {
+          this.render(segment);
+          continue;
+        }
+        // Prep metadata & restore original DOM before batched layout read phase
+        if (segment.sourceText.length >= 60) el.setAttribute('data-jrt-prose', '1');
+        el.removeAttribute(`data-${CSS_PREFIX}queued`);
+        if (segment.nmtDraft) el.setAttribute(`data-${CSS_PREFIX}draft`, '1');
+        else el.removeAttribute(`data-${CSS_PREFIX}draft`);
+        const srcAttr = this._resolveProvenanceSrc(segment);
+        el.setAttribute(`data-${CSS_PREFIX}src`, srcAttr);
+        const provider = segment.resolvedVia === 'cache-context' ? 'cache-' + (segment.refinementProvider || 'gemini')
+          : segment.resolvedVia === 'gemini-auto' ? (segment.refinementProvider || 'gemini')
+          : segment.resolvedVia === 'cache-nmt' ? 'cache-azure'
+          : srcAttr === 'nmt' ? 'azure' : srcAttr;
+        el.setAttribute(`data-${CSS_PREFIX}provider`, provider);
+        if (segment.numericWarn) el.setAttribute(`data-${CSS_PREFIX}warn`, '1');
+        else el.removeAttribute(`data-${CSS_PREFIX}warn`);
+        const existingNodes = el.querySelectorAll ? el.querySelectorAll(`[data-${CSS_PREFIX}for="${segment.id}"]`) : [];
+        for (const n of existingNodes) n.remove();
+        this._restoreOriginalTextNodes(el);
+        el.removeAttribute(`data-${CSS_PREFIX}mode`);
+        el.setAttribute(`data-${CSS_PREFIX}state`, 'translated');
+        regular.push(segment);
+      }
+      if (regular.length === 0) return;
+
+      // Phase 1 (Read): measure all original constraints in a single layout pass
+      const prepared = regular.map(segment => {
+        const el = segment.element;
+        const mode = this._chooseMode(el, segment);
+        segment.renderMode = mode;
+        const navigation = LayoutSafety.isNavigationText(el);
+        const canWrap = LayoutSafety.isFlowField(el) || LayoutSafety.isFlowProse(el);
+        const boxes = LayoutSafety.measureConstraints(el, canWrap, navigation);
+        const elWidth = canWrap ? (el.getBoundingClientRect?.().width || 200) : 200;
+        return { segment, el, mode, navigation, canWrap, boxes, elWidth };
+      });
+
+      // Phase 2 (Write): render all translated text without forcing intermediate reflows
+      const toVerify = [];
+      for (const item of prepared) {
+        const { segment, el, mode, canWrap, elWidth } = item;
+        if (canWrap) {
+          el.setAttribute('data-jrt-flow-field', '1');
+          if (elWidth < 120 && segment.translation.length > 16) {
+            el.setAttribute('data-jrt-flow-small', '1');
+          }
+        }
+        segment.fitStrategy = 'none';
+        if (el.matches?.('a[href^="tel:"]') && el.children?.length) {
+          LayoutSafety.showFallback(el, segment.translation);
+          segment.renderMode = 'layout-fallback';
+          segment.fitStrategy = 'fallback';
+          continue;
+        }
+        this._renderTranslatedContent(el, segment, displayMode, mode);
+        if (item.boxes.some(box => box.hasEllipsis) && !el.getAttribute('title')) {
+          el.setAttribute('title', segment.translation);
+        }
+        toVerify.push(item);
+      }
+
+      // Phase 3 (Read + selective fit cascade): verify constraints and adapt only overflowing elements
+      for (const item of toVerify) {
+        this._verifyAndFit(item.segment, item.el, displayMode, item.mode, item.navigation, item.canWrap, item.boxes);
+      }
+    },
+
+    _verifyAndFit(segment, el, displayMode, mode, navigation, canWrap, boxes) {
+      if (canWrap && segment.role === 'heading') {
+        const copy = el.querySelector?.('[data-jrt-prose-copy]');
+        const before = boxes.find(box => box.node === el);
+        if (copy && before && parseFloat(window.getComputedStyle(copy).fontSize) >= 32 &&
+            el.getBoundingClientRect().height > before.height + before.lineHeight * 0.5) {
+          copy.style.setProperty('font-size', '0.85em', 'important');
+          copy.style.setProperty('text-wrap', 'balance', 'important');
+        }
+      }
+
+      let constraint = LayoutSafety.exceedsConstraints(boxes);
+      if (constraint) {
+        const fitControl = this._getFitControl(el);
+        if (fitControl && fitControl !== el) this._fitControls.set(el, fitControl);
+        const maxWVal = boxes.meta?.maxSlotWidth > 0 ? Math.max(36, Math.floor(boxes.meta.maxSlotWidth)) + 'px' : null;
+        if (maxWVal) {
+          el.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+          if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+        }
+        const compactText = this._toCompactCurrency(segment.translation);
+        const hasCurrencyCompact = compactText !== segment.translation;
+        const attempts = [];
+        if (hasCurrencyCompact) {
+          attempts.push({ name: 'compact-yen', fit: 'wrap', text: compactText, allowWrapGrowth: true });
+        } else {
+          attempts.push({ name: 'wrap', fit: 'wrap', text: null, allowWrapGrowth: true });
+        }
+        attempts.push(
+          { name: 'shrink-1', fit: 'wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true },
+          { name: 'shrink-2', fit: 'wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true }
+        );
+        if (!el.matches?.('input,select,textarea') && (segment.translation.length > 24 || !navigation)) {
+          attempts.push({ name: 'clamp-2', fit: 'wrap shrink-2 clamp-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true });
+        }
+        if (fitControl) {
+          attempts.push({ name: 'ellipsis', fit: 'shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false });
+        }
+
+        let appliedCompactText = false;
+        for (const attempt of attempts) {
+          if (attempt.text && !appliedCompactText) {
+            el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
+            const hadFlowField = el.hasAttribute('data-jrt-flow-field');
+            const hadFlowSmall = el.hasAttribute('data-jrt-flow-small');
+            this._restoreOriginalTextNodes(el);
+            if (hadFlowField) el.setAttribute('data-jrt-flow-field', '1');
+            if (hadFlowSmall) el.setAttribute('data-jrt-flow-small', '1');
+            if (fitControl && fitControl !== el) this._fitControls.set(el, fitControl);
+            if (maxWVal) {
+              el.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+              if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+            }
+            this._renderTranslatedContent(el, segment, displayMode, mode, attempt.text);
+            appliedCompactText = true;
+          }
+          this._setFit(el, attempt.fit, fitControl);
+          constraint = LayoutSafety.exceedsConstraints(boxes, {
+            allowWrapGrowth: attempt.allowWrapGrowth,
+            clamped: attempt.name === 'clamp-2' || attempt.name === 'ellipsis',
+          });
+          if (!constraint) {
+            segment.fitStrategy = attempt.name;
+            if ((attempt.name === 'clamp-2' || attempt.name === 'ellipsis') && !el.getAttribute('title')) {
+              el.setAttribute('title', segment.translation);
+            }
+            if (navigation) el.setAttribute('data-jrt-compact-nav', '1');
+            break;
+          }
+        }
+      } else if (navigation) {
+        const navBox = boxes.find(b => b.control || b.node === el);
+        if (navBox && navBox.node.getBoundingClientRect?.().height > navBox.height + 2) {
+          el.setAttribute('data-jrt-compact-nav', '1');
+        }
+      }
+
+      segment.layoutIssue = constraint || null;
+      if (constraint) {
+        el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
+        this._restoreOriginalTextNodes(el);
+        el.removeAttribute(`data-${CSS_PREFIX}mode`);
+        el.removeAttribute(`data-${CSS_PREFIX}orig-text`);
+        this._origTextNodes.delete(el);
+        LayoutSafety.showFallback(el, segment.translation);
+        segment.renderMode = 'layout-fallback';
+        segment.fitStrategy = 'fallback';
+      }
     },
 
     _renderTranslatedContent(el, segment, displayMode, mode, textOverride = null) {
@@ -5885,86 +6419,32 @@
       if (translationEl) translationEl.remove();
       this._restoreOriginalTextNodes(el);
       el.removeAttribute(`data-${CSS_PREFIX}mode`);
-      const navigation = typeof LayoutSafety !== 'undefined' && LayoutSafety.isNavigationText ? LayoutSafety.isNavigationText(el) : false;
-      const canWrap = typeof LayoutSafety !== 'undefined' && LayoutSafety.isFlowField ? (LayoutSafety.isFlowField(el) || LayoutSafety.isFlowProse(el)) : false;
-      const boxes = (typeof LayoutSafety !== 'undefined' && LayoutSafety.measureConstraints)
-        ? LayoutSafety.measureConstraints(el, canWrap, navigation)
-        : [];
+      const navigation = LayoutSafety.isNavigationText(el);
+      const canWrap = LayoutSafety.isFlowField(el) || LayoutSafety.isFlowProse(el);
+      const boxes = LayoutSafety.measureConstraints(el, canWrap, navigation);
       if (canWrap) {
         el.setAttribute('data-jrt-flow-field', '1');
+        if (el.getBoundingClientRect().width < 120 && segment.translation.length > 16) {
+          el.setAttribute('data-jrt-flow-small', '1');
+        }
       }
       segment.renderMode = mode;
       segment.fitStrategy = 'none';
+      if (el.matches?.('a[href^="tel:"]') && el.children?.length) {
+        LayoutSafety.showFallback(el, segment.translation);
+        segment.renderMode = 'layout-fallback';
+        segment.fitStrategy = 'fallback';
+        return;
+      }
 
       this._renderTranslatedContent(el, segment, displayMode, mode);
 
+      // If any box intentionally clips with ellipsis, keep full translation on hover title
       if (boxes.some(box => box.hasEllipsis) && !el.getAttribute('title')) {
         el.setAttribute('title', segment.translation);
       }
 
-      let constraint = (typeof LayoutSafety !== 'undefined' && LayoutSafety.exceedsConstraints)
-        ? LayoutSafety.exceedsConstraints(boxes)
-        : null;
-      if (constraint) {
-        if (boxes.meta?.maxSlotWidth > 0 && el.style?.setProperty) {
-          el.style.setProperty('--jrt-fit-max-w', Math.max(36, Math.floor(boxes.meta.maxSlotWidth)) + 'px');
-        }
-        const compactText = this._toCompactCurrency(segment.translation);
-        const hasCurrencyCompact = compactText !== segment.translation;
-        const attempts = [];
-        if (hasCurrencyCompact) {
-          attempts.push({ name: 'compact-yen', fit: 'wrap', text: compactText, allowWrapGrowth: true });
-        } else {
-          attempts.push({ name: 'wrap', fit: 'wrap', text: null, allowWrapGrowth: true });
-        }
-        attempts.push(
-          { name: 'shrink-1', fit: 'wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true },
-          { name: 'shrink-2', fit: 'wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true }
-        );
-        if (!el.matches?.('input,select,textarea') && (segment.translation.length > 24 || !navigation)) {
-          attempts.push({ name: 'clamp-2', fit: 'wrap shrink-2 clamp-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true });
-        }
-        if (el.matches?.('button,a,label,[role="button"],[role="tab"],[role="menuitem"]')) {
-          attempts.push({ name: 'ellipsis', fit: 'shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false });
-        }
-
-        for (const attempt of attempts) {
-          this._setFit(el, attempt.fit);
-          if (attempt.text) {
-            el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
-            this._restoreOriginalTextNodes(el);
-            if (boxes.meta?.maxSlotWidth > 0 && el.style?.setProperty) {
-              el.style.setProperty('--jrt-fit-max-w', Math.max(36, Math.floor(boxes.meta.maxSlotWidth)) + 'px');
-            }
-            this._setFit(el, attempt.fit);
-            this._renderTranslatedContent(el, segment, displayMode, mode, attempt.text);
-          }
-          constraint = LayoutSafety.exceedsConstraints(boxes, {
-            allowWrapGrowth: attempt.allowWrapGrowth,
-            clamped: attempt.name === 'clamp-2' || attempt.name === 'ellipsis',
-          });
-          if (!constraint) {
-            segment.fitStrategy = attempt.name;
-            if ((attempt.name === 'clamp-2' || attempt.name === 'ellipsis') && !el.getAttribute('title')) {
-              el.setAttribute('title', segment.translation);
-            }
-            if (navigation) el.setAttribute('data-jrt-compact-nav', '1');
-            break;
-          }
-        }
-      }
-
-      segment.layoutIssue = constraint || null;
-      if (constraint) {
-        el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
-        this._restoreOriginalTextNodes(el);
-        el.removeAttribute(`data-${CSS_PREFIX}mode`);
-        el.removeAttribute(`data-${CSS_PREFIX}orig-text`);
-        this._origTextNodes.delete(el);
-        LayoutSafety.showFallback(el, segment.translation);
-        segment.renderMode = 'layout-fallback';
-        segment.fitStrategy = 'fallback';
-      }
+      this._verifyAndFit(segment, el, displayMode, mode, navigation, canWrap, boxes);
     },
 
     _removeTranslation(segmentId, rootDoc = (typeof document !== 'undefined' ? document : null), preserveSiteText = false) {
@@ -6093,21 +6573,16 @@
   // ============================================================
 
   const LayoutSafety = {
-    isAtHome: typeof location !== 'undefined' && /(^|\.)athome\.jp$/i.test(location.hostname),
-    isSuumo:  typeof location !== 'undefined' && /(^|\.)suumo\.jp$/i.test(location.hostname),
-    isHomes:  typeof location !== 'undefined' && /(^|\.)homes\.co\.jp$/i.test(location.hostname),
-    isERoom: typeof location !== 'undefined' && /(^|\.)e-room\.co$/i.test(location.hostname),
-
     installSiteStyles() {
       const css = `
-        /* Universal Flex/Grid Card & Banner Overflow Guard across all Japanese websites (v2.0.0 Stage 4) */
+        /* Universal Flex/Grid Card & Banner Overflow Guard across all Japanese websites (domain-agnostic) */
         a:has([data-${CSS_PREFIX}orig-text]) > div:not([class*="icon"]):not([class*="img"]):not([class*="thumb"]),
         li:has([data-${CSS_PREFIX}orig-text]) > div:not([class*="icon"]):not([class*="img"]):not([class*="thumb"]),
         article:has([data-${CSS_PREFIX}orig-text]) > div:not([class*="icon"]):not([class*="img"]):not([class*="thumb"]) {
           min-width: 0;
           max-width: 100%;
         }
-        [data-${CSS_PREFIX}orig-text] {
+        [data-${CSS_PREFIX}replacement] {
           min-width: 0;
           max-width: 100%;
           overflow-wrap: break-word !important;
@@ -6115,10 +6590,6 @@
         [data-${CSS_PREFIX}draft="1"] {
           opacity: 0.94;
         }
-        ${this.isERoom ? `
-        .dict-cat-banner-card:has(.dict-cat-banner-label[data-${CSS_PREFIX}orig-text]) > div:not(.dict-cat-banner-icon) { min-width: 0; max-width: 100%; width: 100%; }
-        .dict-cat-banner-label[data-${CSS_PREFIX}orig-text] { white-space: normal !important; overflow-wrap: anywhere !important; max-width: 100%; }
-        ` : ''}
         .${CSS_PREFIX}translation {
           min-width: 0;
           word-break: normal !important;
@@ -6128,33 +6599,15 @@
           text-align: inherit;
           text-align-last: auto !important;
         }
-
-        html[data-${CSS_PREFIX}site="athome"] .${CSS_PREFIX}translation {
-          font-size: 0.88em;
-          line-height: 1.35;
-        }
-
-        @media (max-width: 768px) {
-          html[data-${CSS_PREFIX}site="athome"] table td > .${CSS_PREFIX}translation,
-          html[data-${CSS_PREFIX}site="athome"] table th > .${CSS_PREFIX}translation {
-            max-width: 100%;
-            overflow-wrap: break-word;
-          }
-          html[data-${CSS_PREFIX}site="athome"] dl dd > .${CSS_PREFIX}translation {
-            display: inline-block;
-            max-width: 100%;
-          }
-        }
       `;
       injectStyleElement(`${CSS_PREFIX}site-styles`, css);
+    },
 
-      if (typeof document !== 'undefined' && document.documentElement) {
-        if (this.isAtHome && (State.settings?.enableAtHomeAdapter !== false)) {
-          document.documentElement.setAttribute(`data-${CSS_PREFIX}site`, 'athome');
-        } else {
-          document.documentElement.removeAttribute(`data-${CSS_PREFIX}site`);
-        }
-      }
+    isConstrainedCardText(el) {
+      const card = el?.closest?.('a');
+      if (!card || card === el) return false;
+      const rect = card.getBoundingClientRect?.();
+      return Boolean(card.querySelector?.('img, picture, figure, svg') || (rect?.height > 90));
     },
 
     _fallbackTitles: new WeakMap(),
@@ -6175,6 +6628,7 @@
       const blocked = 'header,nav,form,button,label,summary,a,[role="toolbar"],[role="tablist"],[role="menu"],[role="button"],[role="combobox"],[onclick]';
       if (el.closest(blocked) || el.querySelector?.('button,input,select,textarea,[role="button"]')) return false;
       if (el.matches('td,th,dt,dd,[role="cell"],[role="rowheader"],[role="columnheader"]')) return true;
+
       const row = el.closest('li,[role="listitem"],[role="row"]');
       if (!row || row.children.length !== 2 || row.firstElementChild !== el) return false;
       const value = row.lastElementChild;
@@ -6200,6 +6654,7 @@
       const columnAncestors = [];
       let tightestRight = vw;
 
+      // Capture same-row sibling guards (to prevent buttons/labels overlapping prices or adjacent items)
       const siblingGuards = [];
       let nearestRightSibLeft = null;
       if (elOrigRect && elOrigRect.width > 0) {
@@ -6239,30 +6694,40 @@
         const lineHeight = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 16) * 1.2;
         const rect = node.getBoundingClientRect();
         if (!rect.width || !rect.height) continue;
-        if (node !== el && rect.width < vw * 0.92 && rect.right <= vw + 4) {
+        const clipsX = /hidden|clip/.test(style.overflowX);
+        const clipsY = /hidden|clip/.test(style.overflowY);
+        const explicitWidth = Boolean(node.style?.width || (style.maxWidth && style.maxWidth !== 'none'));
+        const isOwnControlWrapper = node !== el && control && !clipsX && !explicitWidth &&
+          node.matches?.('button,a,label,[role="button"],[role="tab"],[role="menuitem"]');
+        if (node !== el && !isOwnControlWrapper && rect.width < vw * 0.92 && rect.right <= vw + 4) {
           tightestRight = Math.min(tightestRight, rect.right);
           const pStyle = node.parentElement && node.parentElement !== el.ownerDocument?.body ? window.getComputedStyle(node.parentElement) : null;
-          const isColumn = /flex|grid|table/.test(pStyle?.display || '') || /card|item|col|box|cell|aside|sidebar/i.test(node.className || '') ||
-            /^(TD|TH|LI|ARTICLE|ASIDE|SECTION)$/.test(node.tagName);
+          const isFlexNavItem = node.tagName === 'LI' && /flex/.test(pStyle?.display || '') &&
+            Boolean(node.closest?.('nav,header,[role="navigation"],[role="menubar"],[role="tablist"]'));
+          const isColumn = !isFlexNavItem && (
+            /grid|table/.test(pStyle?.display || '') ||
+            (/flex/.test(pStyle?.display || '') && rect.width >= 120) ||
+            /card|item|col|box|cell|aside|sidebar/i.test(node.className || '') ||
+            /^(TD|TH|ARTICLE|ASIDE|SECTION)$/.test(node.tagName)
+          );
           if (isColumn && columnAncestors.length < 6) {
             columnAncestors.push({ node, origWidth: rect.width, origRight: rect.right });
           }
         }
         if (depth >= 9) continue;
 
-        const clipsX = /hidden|clip/.test(style.overflowX);
-        const clipsY = /hidden|clip/.test(style.overflowY);
         const clips = /hidden|clip|scroll|auto/.test(style.overflowX + ' ' + style.overflowY);
         const hasEllipsis = (style.textOverflow === 'ellipsis' && clipsX) ||
           (parseInt(style.webkitLineClamp, 10) > 0 && clipsY);
         const compact = rect.height <= lineHeight * 3 && !/^(TD|TH|TR)$/.test(node.tagName) &&
           (node === el || node.parentElement?.matches('header,nav,aside,[role="toolbar"]'));
+        // Do NOT treat a plain inline <span> or medium-width inline-block inside a spacious container as a fixed narrow width budget
         const narrow = node === el && !isInline && rect.width < 48 && rect.height <= lineHeight * 3 &&
           rect.height >= lineHeight * 0.7;
         const flowField = canWrap && node === el;
         const popup = !insidePopup && navigationRoot && node !== navigationRoot &&
           (style.position === 'absolute' || node.matches('[role="menu"]'));
-        const explicitWidth = Boolean(node.style?.width || (style.maxWidth && style.maxWidth !== 'none'));
+        // Allow ONLY unstyled non-button <label> with clear right margin and no colliding right sibling to grow up to its parent edge
         let freeUnstyledLabel = false;
         if (control && !hasPillChrome && node.tagName === 'LABEL' && !positioned && !clips && !explicitWidth &&
             !siblingGuards.some(s => s.side === 'right') &&
@@ -6289,6 +6754,7 @@
         });
         if (popup) {
           insidePopup = true;
+          // Rounded popup panels often clip for styling while their height remains content-driven.
           for (const box of boxes) box.allowGrowth = true;
         }
       }
@@ -6297,7 +6763,10 @@
         const rightBound = nearestRightSibLeft !== null ? Math.min(tightestRight, nearestRightSibLeft - 4) : (tightestRight - 2);
         const slotRoom = Math.max(elOrigRect.width, rightBound - elOrigLeft);
         const elHasChrome = el.tagName === 'BUTTON' || el.getAttribute?.('role') === 'button' ||
-          Boolean(boxes[0]?.hasPillChrome);
+          Boolean(boxes[0]?.hasPillChrome) || Boolean(boxes[1]?.control && boxes[1]?.hasPillChrome);
+        const pillMax = elOrigRect.width < 75
+          ? Math.min(slotRoom, Math.max(elOrigRect.width * 1.9, 108))
+          : Math.min(slotRoom, Math.max(elOrigRect.width * 1.25, elOrigRect.width + 20));
         boxes.meta = {
           origLeft: elOrigLeft,
           origRight: elOrigRight,
@@ -6305,7 +6774,7 @@
           tightestRight,
           columnAncestors,
           siblingGuards,
-          maxSlotWidth: elHasChrome ? Math.min(slotRoom, Math.max(elOrigRect.width * 1.25, elOrigRect.width + 16)) : slotRoom,
+          maxSlotWidth: elHasChrome ? pillMax : slotRoom,
         };
       }
       return boxes;
@@ -6346,7 +6815,9 @@
         const {node, width, height, bottom, lineHeight, fixedBudget, growWidth, isInline, clips,
           hasEllipsis, control, isPopup, allowGrowth, overflowX, overflowY, popupOverflowX, popupOverflowY} = box;
         const rect = node.getBoundingClientRect();
+        // Skip width-growth checks on a pure unclipped inline node (its parent box guards real boundaries)
         if (isInline && !clips && !control && !box.positioned) continue;
+        // Intentional ellipsis / line-clamp by the site itself (or our clamp-2) is not a layout failure
         const isClampedTarget = clamped && node === targetNode && !box.positioned;
         if (!hasEllipsis && !popupOverflowX && node.clientWidth > 0 && node.scrollWidth - node.clientWidth > overflowX + 3) {
           return node.tagName + ':horizontal-overflow';
@@ -6390,64 +6861,18 @@
       el.removeAttribute('data-jrt-layout-fallback');
     },
 
-    isConstrainedCardText(el) {
-      const card = el?.closest?.('a');
-      if (!card || card === el) return false;
-      const rect = card.getBoundingClientRect?.();
-      return Boolean(card.querySelector?.('img, picture, figure, svg') || (rect?.height > 90));
-    },
-
-    fitTranslatedElement(el) {
-      if (IS_NODE_TEST || !el || !el.style || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return;
-      try {
-        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
-        if (!rect || rect.width <= 0) return;
-
-        if (!el.hasAttribute(`data-${CSS_PREFIX}orig-fit`)) {
-          el.setAttribute(`data-${CSS_PREFIX}orig-fit`, JSON.stringify({
-            fontSize: el.style.fontSize || '',
-            whiteSpace: el.style.whiteSpace || '',
-            lineHeight: el.style.lineHeight || '',
-            overflowWrap: el.style.overflowWrap || '',
-            wordBreak: el.style.wordBreak || '',
-          }));
-        }
-
-        const cs = window.getComputedStyle(el);
-        const origFontPx = parseFloat(cs.fontSize) || 14;
-        const text = (el.textContent || '').trim();
-        const isMultiWord = /\s/.test(text);
-        const inNavHeader = Boolean(el.closest?.('header, nav, [class*="header"], [class*="nav"]'));
-
-        if (el.scrollWidth > el.clientWidth + 2 && el.clientWidth > 0) {
-          if (isMultiWord && cs.whiteSpace === 'nowrap' && !inNavHeader) {
-            el.style.whiteSpace = 'normal';
-            el.style.lineHeight = '1.18';
-            el.style.overflowWrap = 'break-word';
-            el.style.wordBreak = 'normal';
-          }
-          if (el.scrollWidth > el.clientWidth + 2 && el.clientWidth > 0) {
-            const ratio = Math.max(0.68, (el.clientWidth - 2) / el.scrollWidth);
-            const targetPx = Math.max(9.5, Math.round(origFontPx * ratio * 10) / 10);
-            if (targetPx < origFontPx) {
-              el.style.fontSize = `${targetPx}px`;
-            }
-          }
-        }
-      } catch {}
-    },
-
-    restoreElementFit(el) {
-      if (!el || !el.style || !el.hasAttribute?.(`data-${CSS_PREFIX}orig-fit`)) return;
-      try {
-        const orig = JSON.parse(el.getAttribute(`data-${CSS_PREFIX}orig-fit`) || '{}');
-        el.style.fontSize = orig.fontSize || '';
-        el.style.whiteSpace = orig.whiteSpace || '';
-        el.style.lineHeight = orig.lineHeight || '';
-        el.style.overflowWrap = orig.overflowWrap || '';
-        el.style.wordBreak = orig.wordBreak || '';
-      } catch {}
-      el.removeAttribute(`data-${CSS_PREFIX}orig-fit`);
+    compactTableLabel(el, source) {
+      const cell = el?.closest?.('td,th,dt,[role="rowheader"],[role="columnheader"]');
+      const width = cell?.getBoundingClientRect?.().width;
+      if (!(width > 0 && width <= 125)) return '';
+      const labels = {
+        '住所': 'Адрес', '所在地': 'Адрес', '交通': 'Проезд', '築年': 'Год',
+        '築年月': 'Постройка', '建築年': 'Год', '階数': 'Этажей',
+        '階建': 'Этажей', '構造': 'Каркас', '間取り': 'План', '広さ': 'Площадь',
+        '専有面積': 'Площадь', '建物種別': 'Тип дома', '階/階建': 'Этаж / всего',
+        '敷金/保証金': 'Залог / гарантия', '礼金/償却': 'Взнос / удержание',
+      };
+      return labels[source.normalize('NFKC').trim()] || '';
     },
 
     enforceSafeDisplay(el, segment) {
@@ -7333,6 +7758,7 @@
     _lastUrl: typeof location !== 'undefined' ? location.href : '',
     _urlCheckInterval: null,
     _historyHooked: false,
+    _eventsBound: false,
 
     init() {
       if (typeof window === 'undefined') return;
@@ -7359,6 +7785,8 @@
     },
 
     _listenEvents() {
+      if (this._eventsBound) return;
+      this._eventsBound = true;
       const handleNav = () => {
         if (location.href !== this._lastUrl) {
           this._lastUrl = location.href;
@@ -7371,19 +7799,22 @@
       window.addEventListener('jrt-urlchange', handleNav);
 
       if (typeof document !== 'undefined') {
+        const resumeOnActivation = () => {
+          if (isPageHidden() || !State.active) return;
+          Promise.all([
+            RequestQueue.loadCrossPageRateState(),
+            TranslationCache.mergeFromStorage(),
+          ]).then(() => {
+            VisibilityScheduler.refreshPrioritiesOnScroll();
+            RequestQueue.resolveInstantSegments();
+            RequestQueue.process();
+          });
+        };
         document.addEventListener('visibilitychange', () => {
-          Telemetry.logEvent('tab_visibility', { hidden: Boolean(document.hidden) });
-          if (!document.hidden && State.active) {
-            Promise.all([
-              RequestQueue.loadCrossPageRateState(),
-              TranslationCache.mergeFromStorage(),
-            ]).then(() => {
-              VisibilityScheduler.refreshPrioritiesOnScroll(),
-              RequestQueue.resolveInstantSegments();
-              RequestQueue.process();
-            });
-          }
+          Telemetry.logEvent('tab_visibility', { hidden: isPageHidden(), browserHidden: Boolean(document.hidden) });
+          resumeOnActivation();
         });
+        window.addEventListener('focus', resumeOnActivation);
       }
 
       clearInterval(this._urlCheckInterval);
@@ -7491,6 +7922,10 @@
       }
       const compiled = this.isValidRemoteScript(cached.code, cached.version);
       if (!compiled.valid) {
+        if (compiled.evalBlocked) {
+          this.pendingDownloadVersion = cached.version;
+          return false;
+        }
         if (hasGMdeleteValue) GM.deleteValue(REMOTE_RUNTIME_KEY).catch(() => {});
         return false;
       }
@@ -7530,8 +7965,14 @@
       if (!IS_NODE_TEST && typeof navigator !== 'undefined' && navigator.webdriver) return { skipped: 'webdriver' };
       try {
         const state = await GM.getValue(REMOTE_CHECK_KEY, null);
+        if (state?.status === 'manual-required' && state.availableVersion && this.compareVersions(state.availableVersion, SCRIPT_VERSION) > 0) {
+          this.pendingDownloadVersion = state.availableVersion;
+          if (typeof UI !== 'undefined' && UI.showUpdateNotice) {
+            UI.showUpdateNotice(state.availableVersion, REMOTE_SCRIPT_URL);
+          }
+        }
         if (state?.lastCheckAt && (now - state.lastCheckAt) < REMOTE_CHECK_INTERVAL_MS) {
-          return { skipped: 'cooldown' };
+          return { skipped: 'cooldown', pendingManualVersion: this.pendingDownloadVersion };
         }
         await GM.setValue(REMOTE_CHECK_KEY, { lastCheckAt: now, availableVersion: state?.availableVersion || null });
         const metaText = await this._fetchText(REMOTE_META_URL, 5000);
@@ -7675,6 +8116,9 @@
     RequestQueue.init(State.settings);
     Lifecycle.init();
     UI.init();
+    if (RemoteUpdater.pendingDownloadVersion && RemoteUpdater.compareVersions(RemoteUpdater.pendingDownloadVersion, SCRIPT_VERSION) > 0) {
+      UI.showUpdateNotice(RemoteUpdater.pendingDownloadVersion, REMOTE_SCRIPT_URL);
+    }
 
     const activeKey = Settings.getActiveApiKey(State.settings);
     if (!activeKey) {

@@ -8,6 +8,31 @@
 
 ---
 
+## [2.2.0] — 2026-12-13 (Полный технический аудит: обе ветки, единые общие модули)
+
+### 1. Качество контекстного нейросетевого перевода (LLM)
+- **Включён контекстный режим по умолчанию (`autoGeminiRefinement: true`):** новые установки (включая iPhone/Mac) сразу задействуют Gemini/Groq при наличии ключа; чекбокс `#jrt-auto-gemini` синхронизируется в `UI.populateFields()`.
+- **Failover без потери контекста (`GeminiClient.translate`):** при `503`/`502`/`504`/`404` на основной модели Gemini запрос к `fallbackModel` (`gemini-3.6-flash`) сохраняет `contextual: meta.contextual` (`CONTEXT_PROMPT` + `fieldContext`) и `timeoutMs`, а при HTTP `400` из-за `thinkingConfig` сначала повторяется без `thinkingConfig` вместо бана резервной модели на всю сессию. Аналогично сохраняются `payloadOpts` и `timeoutMs` при всех повторах Groq.
+- **Уважение выбора провайдера и контекст в ручном уточнении:** явный выбор `groq:*` в `#jrt-model-select` ставит GroqCloud первым в цепочке; `retranslateSegment()` («Уточнить один перевод» / `Alt+Click`) передаёт полный контекст раздела, табличных заголовков и полей и сохраняет перевод в контекстный кэш.
+- **Поддержка длинных абзацев (>1800 символов):** в `scheduleVisibleRefinement` подключено разбиение по границам японских предложений (`_translateOversizedSegmentBySentences`, до 6000 симв.) с сохранением контекста.
+- **Изоляция кэша Azure от смены LLM (`AZURE_NMT_CACHE_MODEL = 'azure-nmt'`):** переключение модели в панели (Gemini ↔ Groq / Flash-Lite ↔ Flash) больше не сбрасывает закэшированные переводы Azure и не тратит повторно квоту F0. Добавлено ограничение длины одиночного элемента Azure (`MAX_SINGLE_TEXT_CHARS = 9500`).
+
+### 2. Универсальная адаптивная вёрстка и полнота перевода
+- **Поддержка вложенных `<span>` внутри кнопок/ссылок (`Renderer._getFitControl`, `data-jrt-fit-host="1"`, `LayoutSafety.measureConstraints`):** кнопки вида `<button><svg/><span>Текст</span></button>` больше не выпадают из каскада — родительский контрол получает `data-jrt-fit-host="1"` и `--jrt-fit-max-w` без двойного уменьшения шрифта и не засчитывается как собственная жёсткая граница `tightestRight`, а шаг `ellipsis` работает и для вложенного `<span>`.
+- **Чистый каскад без лишних перерисовок и зажимов:** сжатие `иен → ¥` выполняется один раз без повторного сброса `data-jrt-flow-field`; короткие кнопки (<75px) получили адекватный запас `maxSlotWidth` при наличии свободного места, а гибкие `<li>` в горизонтальных меню не дают ложных `:column-expand`.
+- **Полнота перевода и словарь:** снят искусственный потолок `cjk <= 10` на подтверждённых японских страницах (длинные чисто иероглифические заголовки и адреса больше не пропускаются, при усиленной фильтрации упрощённого китайского); исправлена опечатка `Нихоombаси` → `Нихомбаси`.
+
+### 3. Производительность (iPhone Safari), стабильность и `RemoteUpdater`
+- **Устранение layout thrashing:** добавлена двухфазная пакетная отрисовка `Renderer.renderBatch()` (сначала замеры, затем запись, затем селективный каскад); предвычисление рангов перед `.sort()` в `VisibilityScheduler` и `scheduleVisibleRefinement`; кэш `extractText` на время прохода `SegmentCollector.collect()`; исключены 25 холостых `getBoundingClientRect()` каждые 300 мс в `Telemetry._buildCurrentTabSummary()`.
+- **Устранение утечек наблюдателей/слушателей:** `VisibilityScheduler.init()` очищает предыдущие наблюдатели, `destroy()` снимает reveal-слушатели, `Lifecycle._listenEvents()` защищён флагом `_eventsBound`, а `_attrScanCooldown` в `MutationObserver` проверяется до `.closest(...)`.
+- **Устойчивый `RemoteUpdater` при строгом CSP:** `EvalError` на одном сайте со строгим CSP больше не удаляет `REMOTE_RUNTIME_KEY` для остальных сайтов, а уведомление `manual-required` (`UI.showUpdateNotice`) сохраняется до фактической установки обновления.
+
+### 4. Унификация кодовой базы и очистка мёртвого кода
+- Из `Azure-Pilot.user.js` удалено ~865 строк мёртвого кода старой GTX-очереди и холостые чтения `GM` на старте; удалены последние доменные хаки (`isAtHome`, `isERoom`, `isSuumo`, `isHomes`) и конфликтующий устаревший `fitTranslatedElement()` из основной ветки.
+- Все 6 общих универсальных модулей (`LanguageDetector`, `PageProfileDetector`, `SegmentCollector`, `VisibilityScheduler`, `Glossary`, `Renderer`, `LayoutSafety`) приведены к **100% побайтовой идентичности** между `Azure-Pilot.user.js` и `Japanese-Russian-Smart-Translator.user.js`, с автоматической проверкой паритета в `tests/azure_pilot.cjs`.
+
+---
+
 ## [2.1.5] — 2026-12-08 (Обе ветки + GitHub автообновление)
 
 ### Автообновление с GitHub раз в сутки и сохранение ключей

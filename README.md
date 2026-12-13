@@ -1,30 +1,45 @@
-# Japanese → Russian Smart Page Translator (`v1.7.0`)
+# Japanese → Russian Smart Translator (`v2.2.0`)
 
-Сверхбыстрый, безопасный к вёрстке пользовательский скрипт для перевода любых японских сайтов на русский язык в **Safari (macOS и iOS/iPhone)** через расширение **Userscripts** (с поддержкой **Google Gemini** и **Groq Cloud API**).
+Быстрый, адаптивный к вёрстке и контекстный переводчик японских сайтов (JP → RU) для **Safari (macOS и iOS/iPhone)** через расширение **Userscripts** (а также Tampermonkey / Violentmonkey). Работает на любых японских доменах (`@match *://*/*`) без платного собственного сервера и без доменных костылей.
 
-## Ключевые возможности `v1.7.0`
+## Как устроен перевод (`v2.2.0`)
 
-1. **Актуальные модели Groq Cloud и авто-failover**:
-   - Устаревшие модели (`qwen/qwen3-32b`, `llama-3.3-70b-versatile`) автоматически мигрируют в настройках (`settingsVersion: 8`) на активные быстрые модели бесплатного/developer-тарифа: `groq:qwen/qwen3.8-27b`, `groq:openai/gpt-oss-120b` и `groq:openai/gpt-oss-20b`.
-   - Для моделей Qwen используются `reasoning_format: 'hidden'` и `reasoning_effort: 'none'` (с автоматическим откатом при HTTP 400).
-   - При ошибке `404` / `decommissioned` скрипт динамически запрашивает `GET /openai/v1/models` и переключается на доступную модель.
-2. **Универсальная типографика и защита вёрстки (macOS и iPhone)**:
-   - Принудительный сброс межбуквенного интервала (`letter-spacing: 0 !important`), `hyphens: none !important` и пропорциональный системный стек шрифтов (`SF Pro Text`, `-apple-system`, `Segoe UI`, `Roboto`) для всех переведённых элементов, `<label>` и `input::placeholder` (исключая иконки).
-   - Уменьшенный шрифт ссылок в шапке (`0.84em`) и пропорциональное масштабирование `LayoutSafety.fitTranslatedElement(el)` (до `9.5px`) предотвращают наложение пунктов меню на логотипы и переполнение карточек/кнопок префектур.
-3. **Честное переключение «Оригинал + перевод» (`bilingual`) и «Только перевод» (`translation`)**:
-   - В режиме `bilingual` карточки объектов, списки и текстовые `<span>` сохраняют японский оригинал с русским подстрочником `.jrt-translation`, а на место заменяются только кнопки, ссылки-не-карточки и навигация.
-4. **Максимальное ускорение первого экрана и Groq**:
-   - Сокращённый `SYSTEM_PROMPT`, компактный первый пакет `Wave 0` (`12` элементов / `550` символов), минимальное ожидание до старта (`80 мс`) и `maxConcurrent: 2` (`burstSize: 5`) для Groq.
-5. **Умный раздельный кэш шаблонов и динамики**:
-   - Статические элементы интерфейса и шаблоны сайтов хранятся отдельно (`jrt_template_cache`, TTL `90` дней), а разовые описания и статьи — в `jrt_cache` (TTL `30` дней) и вытесняются по LRU в первую очередь.
-6. **Обновлённый UI (`Переводчик JP → RU`)**:
-   - Метка языка `JP → RU` (`sourceLanguage: 'jp'`), поднятая по умолчанию кнопка FAB (`bottom: 84px`) для защиты от перекрытия нижних виджетов, а также перетаскивание кнопки с сохранением позиции (`fabOffset`).
+1. **Мгновенный локальный слой (0 мс, 0 API):** универсальный словарь, форматы цен/дат/японских эр/маршрутов/дней недели + двухтировый междоменный кэш в памяти Userscripts (`dynamic` 30 дн. и `template` 90 дн.).
+2. **Быстрый первый проход (~0.3–0.5 с):**
+   - **Основная рабочая сборка (рекомендуется):** [azure-safari-pilot/Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js) — прямой Azure Translator F0 (`northeurope`, 2 млн симв./мес бесплатно, до 2 параллельных пакетов), изолированный кэш `'azure-nmt'`.
+   - **Классическая сборка (без Azure):** [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js) (+ идентичная копия [Japanese-Russian-Smart-Translator.txt](Japanese-Russian-Smart-Translator.txt) для iOS) — Google GTX + прямая LLM-очередь.
+   - Обе сборки используют **идентичные побайтово** универсальные модули (`LanguageDetector`, `PageProfileDetector`, `SegmentCollector`, `VisibilityScheduler`, `Glossary`, `Renderer`, `LayoutSafety`).
+3. **Контекстное нейросетевое уточнение (Gemini → GroqCloud):**
+   - Включено по умолчанию (`autoGeminiRefinement: true`, активируется автоматически при наличии ключа Gemini или Groq).
+   - Передаёт в модель профиль страницы (`real_estate` / `ecommerce` / `general`), заголовок раздела, связанные заголовки таблиц (`<th>`), подписи форм (`<label>`) и значение ячейки для вложенных кнопок.
+   - Автоматический failover (`gemini-3.5-flash-lite` → `gemini-3.6-flash` → GroqCloud `qwen/qwen3.8-27b` / `gpt-oss-120b`) с сохранением контекста, 3-уровневой проверкой чисел/сумм в иенах и разбиением длинных абзацев (>1800 симв.) по предложениям.
+4. **Универсальная защита вёрстки (без правил по доменам):**
+   - Поэтапный каскад подгонки `data-jrt-fit` (`compact-yen` → `wrap` → `shrink-1` → `shrink-2` → `clamp-2` → `ellipsis`) с поддержкой вложенных `<span>` внутри `<button>`/`<a>` (`data-jrt-fit-host="1"`), контролем границ карточек и столкновений с соседями.
+   - Пакетная двухфазная отрисовка (`Renderer.renderBatch`) без layout thrashing на iPhone, изоляция русской прозы от CJK-разрядки, защита живых таймеров.
+5. **Автообновление с GitHub и изоляция ключей:**
+   - Манифесты `@updateURL`/`@downloadURL` + бесшовный `RemoteUpdater` (проверка раз в 24 часа после старта перевода, устойчив к строгому CSP).
+   - Все API-ключи (Azure, Gemini, Groq) хранятся **только локально** в `GM`-памяти устройства и автоматически сохраняются при обновлениях.
 
-## Установка и обновление
+## Установка (Safari macOS / iOS)
 
-1. Откройте расширение **Userscripts** в Safari (macOS или iOS/iPhone).
-2. Замените содержимое скрипта кодом из файла:
-   - На Mac: `Japanese-Russian-Smart-Translator.user.js`
-   - На iPhone / iPad: `Japanese-Russian-Smart-Translator.txt`
-3. В плавающей панели переводчика (`v1.7.0`) вы можете сохранить сразу оба ключа (**1. Ключ Google Gemini** и **2. Ключ Groq Cloud**) и переключать модели в выпадающем списке в любой момент.
-4. Полное техническое описание архитектуры и журнал всех версий находятся в файле `TECHNICAL_ARCHITECTURE.md`.
+1. Установите расширение **Userscripts** для Safari.
+2. Откройте прямую ссылку на скрипт (рекомендуется Azure + Gemini/Groq):
+   - [Azure-Pilot.user.js (raw)](https://raw.githubusercontent.com/07enzo07-cmd/Japanese-Russian-Smart-Translator/main/azure-safari-pilot/Azure-Pilot.user.js)
+   - или классическую сборку: [Japanese-Russian-Smart-Translator.user.js (raw)](https://raw.githubusercontent.com/07enzo07-cmd/Japanese-Russian-Smart-Translator/main/Japanese-Russian-Smart-Translator.user.js)
+3. На любой японской странице нажмите синюю кнопку переводчика и сохраните бесплатные ключи:
+   - **Azure Translator F0** (мгновенный первый экран),
+   - **Google Gemini (AI Studio)** и/или **Groq Cloud** (контекстное качество).
+
+## Проверка и документация
+
+```bash
+node tests/run_tests.js      # 83/83 регрессионных теста (включая ядро, вёрстку, LLM, RemoteUpdater)
+node tests/azure_pilot.cjs   # Тесты Azure Pilot, контекстных пакетов и сверка идентичности общих модулей
+```
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — актуальная архитектура и модули
+- [CHANGELOG.md](CHANGELOG.md) — полная история изменений (`1.0.0` → `2.2.0`)
+- [DECISIONS.md](DECISIONS.md) — технические решения и компромиссы
+- [PROGRESS.md](PROGRESS.md) — статус проверок и этапов
+- [QUALITY-BENCHMARK.md](QUALITY-BENCHMARK.md) — эталонный корпус и протокол приёмки качества
+- [AGENTS.md](AGENTS.md) — правила разработки, тестирования и деплоя

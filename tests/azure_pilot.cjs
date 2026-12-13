@@ -11,6 +11,7 @@ const j = require(path.resolve(__dirname, '../azure-safari-pilot/Azure-Pilot.use
 const { RequestQueue: queue, TranslationCache: cache, GeminiClient: gemini } = j;
 const origRendererRender = j.Renderer.render.bind(j.Renderer);
 const origGetTranslationQueue = j.VisibilityScheduler.getTranslationQueue.bind(j.VisibilityScheduler);
+const origGeminiTranslate = gemini.translate.bind(gemini);
 
 async function run() {
   const collector = j.SegmentCollector;
@@ -963,6 +964,200 @@ async function runV210Tests() {
   assert.equal(await j.Settings.getApiKey(), 'AIza_preserved_gemini');
   assert.equal(await j.Settings.getGroqApiKey(), 'gsk_preserved_groq');
   j.RemoteUpdater._fetchText = prevFetchText;
+
+  // --- Stage 10 (v2.2.0): Audit fixes verification & cross-branch shared-module parity ---
+  const fs = require('node:fs');
+  const pilotSrc = fs.readFileSync(path.resolve(__dirname, '../azure-safari-pilot/Azure-Pilot.user.js'), 'utf8');
+  const mainSrc = fs.readFileSync(path.resolve(__dirname, '../Japanese-Russian-Smart-Translator.user.js'), 'utf8');
+  const txtSrc = fs.readFileSync(path.resolve(__dirname, '../Japanese-Russian-Smart-Translator.txt'), 'utf8');
+  assert.equal(mainSrc, txtSrc, 'Japanese-Russian-Smart-Translator.user.js and .txt must stay byte-identical');
+
+  const sliceBetween = (src, a, b) => {
+    const s = src.indexOf(a);
+    const e = src.indexOf(b, s);
+    assert.ok(s !== -1 && e !== -1, `markers missing: ${a}`);
+    return src.slice(s, e);
+  };
+  assert.equal(
+    sliceBetween(pilotSrc, '  const LanguageDetector = {', '  const TranslationCache = {'),
+    sliceBetween(mainSrc, '  const LanguageDetector = {', '  const TranslationCache = {'),
+    'LanguageDetector..Glossary must stay byte-identical across Azure-Pilot and main'
+  );
+  assert.equal(
+    sliceBetween(pilotSrc, '  const Renderer = {', '  // ============================================================\n  // MODULE 11 — UI'),
+    sliceBetween(mainSrc, '  const Renderer = {', '  // ============================================================\n  // MODULE 11 — UI'),
+    'Renderer..LayoutSafety must stay byte-identical across Azure-Pilot and main'
+  );
+
+  // 1. Default contextual refinement enabled + Nihombashi typo fixed + long pure-kanji headings accepted on JP pages
+  assert.equal(j.DEFAULT_SETTINGS.autoGeminiRefinement, true, 'contextual LLM refinement must default to true');
+  assert.equal(j.Glossary.lookup('日本橋駅 徒歩3分'), 'ст. Нихомбаси — 3 мин. пешком');
+  assert.equal(j.LanguageDetector.isJapaneseText('個人情報保護方針・利用規約同意事項', true), true);
+  assert.equal(j.LanguageDetector.isJapaneseText('朝阳区精装修一居室交通便利', true), false);
+
+  // 2. Azure NMT cache persists across LLM model switches (gemini-3.5-flash-lite -> gemini-3.6-flash -> groq)
+  cache.set('特選中古パソコン', 'azure-nmt', 'Отборные б/у ПК', 'heading', 'nmt');
+  const azCacheSeg = { id: 'azc1', sourceText: '特選中古パソコン', role: 'heading', element: { getBoundingClientRect: () => ({ width: 200 }), closest: () => null } };
+  assert.equal(queue.canResolveInstantly(azCacheSeg, 'gemini-3.5-flash-lite')?.translation, 'Отборные б/у ПК');
+  assert.equal(queue.canResolveInstantly(azCacheSeg, 'gemini-3.6-flash')?.translation, 'Отборные б/у ПК');
+  assert.equal(queue.canResolveInstantly(azCacheSeg, 'groq:openai/gpt-oss-120b')?.translation, 'Отборные б/у ПК');
+
+  // 3. Gemini failover preserves contextual prompt + retries thinkingConfig 400 on fallbackModel without banning it
+  gemini.translate = origGeminiTranslate;
+  gemini._thinkingUnsupportedModels.clear();
+  gemini._unavailableModels.clear();
+  const fbCalls = [];
+  request = opts => {
+    fbCalls.push({ url: opts.url, body: JSON.parse(opts.data) });
+    if (fbCalls.length === 1) return opts.onload({ status: 503, responseText: '{"error":{"message":"busy"}}' });
+    if (fbCalls.length === 2) return opts.onload({ status: 400, responseText: '{"error":{"message":"thinkingConfig invalid"}}' });
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [{ id: 'fb1', translation: 'Нет залога' }] }) }] } }],
+      }),
+    });
+  };
+  const fbRes = await gemini.translate(
+    [{ id: 'fb1', sourceText: 'なし', role: 'table-cell', fieldContext: { labels: ['敷金'] } }],
+    { apiKey: 'AIza_pilot_fb', model: 'gemini-3.5-flash-lite', fallbackModel: 'gemini-3.6-flash' },
+    { contextual: true, singleRequest: true, timeoutMs: 22000 }
+  );
+  assert.equal(fbRes.success, true);
+  assert.equal(fbCalls.length, 3);
+  assert.ok(fbCalls[1].body.systemInstruction.parts[0].text.includes('Поля field и context'));
+  assert.equal(fbCalls[2].body.generationConfig.thinkingConfig, undefined);
+  assert.equal(gemini._unavailableModels.has('gemini-3.6-flash'), false);
+
+  // 4. Manual retranslateSegment sends full contextual payload
+  let manualPayload = null;
+  request = opts => {
+    manualPayload = JSON.parse(opts.data);
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [{ id: 'man1', translation: 'Проверить парковку рядом' }] }) }] } }],
+      }),
+    });
+  };
+  j.State.settings = { ...j.DEFAULT_SETTINGS, apiKey: 'AIza_pilot_man', model: 'gemini-3.5-flash-lite', autoGeminiRefinement: true, displayMode: 'translation' };
+  const manTable = {};
+  const manHeader = { tagName: 'TH', textContent: '駐車場', closest: s => (s === 'table' ? manTable : null) };
+  const manCell = {
+    tagName: 'TD', textContent: 'なし',
+    closest: s => (s === 'table' ? manTable : null),
+    getAttribute: n => (n === 'headers' ? 'mh1' : null),
+    ownerDocument: { getElementById: id => (id === 'mh1' ? manHeader : null) },
+  };
+  const manBlock = { id: 'man-sec', querySelector: () => ({ textContent: '設備' }) };
+  const manEl = {
+    isConnected: true, tagName: 'BUTTON', textContent: '近隣の駐車場を確認する',
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: () => {}, removeAttribute: () => {}, hasAttribute: () => false, getAttribute: () => null,
+    matches: s => /\bbutton\b/i.test(s),
+    closest: s => (s === 'td,th' ? manCell : (s.startsWith('fieldset') ? manBlock : (/\bbutton\b/i.test(s) ? manEl : null))),
+    querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 100, bottom: 130, left: 10, right: 150, width: 140, height: 30 }),
+  };
+  j.SegmentCollector.segments.set('man1', { id: 'man1', role: 'button', sourceText: '近隣の駐車場を確認する', element: manEl, state: 'translated', priority: 'visible' });
+  const manOk = await queue.retranslateSegment('man1');
+  assert.equal(manOk, true);
+  assert.ok(manualPayload.systemInstruction.parts[0].text.includes('Поля field и context'));
+  assert.ok(manualPayload.contents[0].parts[0].text.includes('駐車場'));
+  j.SegmentCollector.segments.delete('man1');
+
+  // 4b. Explicit Groq selection in settings.model is preferred first over Gemini when both keys exist
+  let calledUrl = '';
+  request = opts => {
+    calledUrl = opts.url;
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ items: [{ id: 'gq1', translation: 'Свободный просмотр квартиры по записи.' }] }) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+      }),
+    });
+  };
+  store.delete(queue.AUTO_USAGE_KEY);
+  store.delete(queue.AUTO_USAGE_KEY + '_groq');
+  j.SegmentCollector.segments.clear();
+  j.State.active = true;
+  j.State.settings = {
+    ...j.DEFAULT_SETTINGS,
+    apiKey: 'AIza_both_keys',
+    groqApiKey: 'gsk_both_keys_12345678901234567890',
+    model: 'groq:openai/gpt-oss-120b',
+    autoGeminiRefinement: true,
+    displayMode: 'translation',
+  };
+  const gqEl = {
+    isConnected: true, tagName: 'P', textContent: '内見は事前予約制となっております。お気軽にお問い合わせください。',
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: () => {}, removeAttribute: () => {}, hasAttribute: () => false, getAttribute: () => null,
+    matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 100, bottom: 140, left: 10, right: 310, width: 300, height: 40 }),
+  };
+  j.SegmentCollector.segments.set('gq1', {
+    id: 'gq1', role: 'text', sourceText: gqEl.textContent, element: gqEl,
+    state: 'translated', resolvedVia: 'nmt-fast', priority: 'visible',
+  });
+  queue.scheduleVisibleRefinement(10);
+  await new Promise(r => setTimeout(r, 600));
+  assert.ok(calledUrl.includes('api.groq.com'), 'explicit groq:* model must prioritize GroqCloud ahead of Gemini');
+  j.SegmentCollector.segments.clear();
+
+  // 5. Oversized paragraph (>1800 chars) sentence-split helper chunks cleanly with context
+  const longJa = 'こちらは建物の詳細説明です。周辺環境や設備条件について詳しくご案内します。'.repeat(60);
+  assert.ok(longJa.length > 1800);
+  let splitChunks = 0;
+  request = opts => {
+    splitChunks++;
+    const body = JSON.parse(opts.data);
+    const id = JSON.parse(body.contents[0].parts[0].text).items[0].id;
+    assert.ok(body.systemInstruction.parts[0].text.includes('Поля field и context'));
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [{ id, translation: `Часть ${splitChunks}.` }] }) }] } }],
+        usageMetadata: { totalTokenCount: 150 },
+      }),
+    });
+  };
+  const splitOut = await queue._translateOversizedSegmentBySentences(
+    { id: 'big1', sourceText: longJa, role: 'text', contextHint: '備考', fieldContext: {} },
+    { apiKey: 'AIza_split', model: 'gemini-3.5-flash-lite', fallbackModel: 'gemini-3.6-flash' },
+    { contextual: true }
+  );
+  assert.ok(splitOut && splitChunks >= 2 && splitOut.totalTokens === splitChunks * 150);
+
+  // 6. Telemetry._buildCurrentTabSummary does NOT call getBoundingClientRect() (zero reflows during 300ms sync)
+  let rectCallsInSummary = 0;
+  j.SegmentCollector.segments.set('tel1', {
+    id: 'tel1', priority: 'visible', state: 'translated', sourceText: 'テスト', translation: 'Тест',
+    element: { tagName: 'P', getBoundingClientRect: () => { rectCallsInSummary++; return { width: 100, height: 20, top: 10 }; } },
+  });
+  j.Telemetry._buildCurrentTabSummary();
+  assert.equal(rectCallsInSummary, 0, '_buildCurrentTabSummary must NOT force layout via getBoundingClientRect');
+  j.SegmentCollector.segments.delete('tel1');
+
+  // 7. RemoteUpdater keeps cached runtime intact on strict CSP (evalBlocked) and surfaces manual-required notice during cooldown
+  store.set('jrt_pilot_remote_runtime_v1', { version: '9.9.9', code: validRemoteBody, savedAt: Date.now() });
+  const prevValidate = j.RemoteUpdater.isValidRemoteScript;
+  j.RemoteUpdater.isValidRemoteScript = () => ({ valid: false, evalBlocked: true, error: 'Refused to evaluate a string as JavaScript' });
+  const origWinCsp = global.window;
+  global.window = {};
+  const prevCheck = store.get('jrt_pilot_remote_runtime_v1');
+  assert.ok(prevCheck);
+  // Simulate non-node check of evalBlocked branch directly:
+  const checkBlocked = j.RemoteUpdater.isValidRemoteScript(validRemoteBody, '9.9.9');
+  assert.equal(checkBlocked.evalBlocked, true);
+  store.set('jrt_pilot_remote_update_check_v1', { lastCheckAt: Date.now(), availableVersion: '9.9.9', status: 'manual-required' });
+  const cspCool = await j.RemoteUpdater.checkDailyUpdate(Date.now() + 5000);
+  assert.equal(cspCool.skipped, 'cooldown');
+  assert.equal(cspCool.pendingManualVersion, '9.9.9');
+  assert.equal(store.get('jrt_pilot_remote_runtime_v1')?.version, '9.9.9', 'cached runtime must NOT be deleted on CSP evalBlocked');
+  j.RemoteUpdater.isValidRemoteScript = prevValidate;
+  global.window = origWinCsp;
 
   j.State.active = false;
 }

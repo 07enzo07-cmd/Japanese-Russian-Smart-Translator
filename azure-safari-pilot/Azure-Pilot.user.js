@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator — Azure Pilot
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.1.5
+// @version      2.2.0
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.1.5';
+  const SCRIPT_VERSION = '2.2.0';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_pilot_';
@@ -239,7 +239,7 @@
       return samples;
     },
 
-    _buildTabCounts() {
+    _buildTabCounts(includeSamples = false) {
       const byPriority = { visible: 0, prefetch: 0, background: 0 };
       const byState = { discovered: 0, 'in-flight': 0, translated: 0, failed: 0, stale: 0 };
       const byMode = { bilingual: 0, replace: 0, compact: 0, tooltip: 0, option: 0, placeholder: 0 };
@@ -257,7 +257,7 @@
             byFitStrategy[seg.fitStrategy] = (byFitStrategy[seg.fitStrategy] || 0) + 1;
           }
 
-          if (layoutSamples.length < 25 && (seg.state === 'failed' || seg.priority === 'visible')) {
+          if (includeSamples && layoutSamples.length < 25 && (seg.state === 'failed' || seg.priority === 'visible')) {
             const rect = (seg.element && typeof seg.element.getBoundingClientRect === 'function')
               ? seg.element.getBoundingClientRect()
               : { width: 0, height: 0, top: 0 };
@@ -286,7 +286,7 @@
     },
 
     _buildCurrentTabSummary() {
-      const { byPriority, byState, byMode, byFitStrategy } = this._buildTabCounts();
+      const { byPriority, byState, byMode, byFitStrategy } = this._buildTabCounts(false);
       return {
         tabId: this._tabId,
         updatedAt: new Date().toISOString(),
@@ -372,7 +372,7 @@
     },
 
     buildReport(globalStored = null) {
-      const { layoutSamples } = this._buildTabCounts();
+      const { layoutSamples } = this._buildTabCounts(true);
       const safeSettings = typeof Settings !== 'undefined' ? Settings.exportSafeConfig() : {};
       const globalData = globalStored || this._globalCache || { tabs: {}, apiCalls: [] };
       const currentTabSummary = this._buildCurrentTabSummary();
@@ -466,10 +466,10 @@
     maxConcurrent: 1,
     burstSize: 3,
 
-    // Progressive Fast-First-Screen Strategy (v2.0.0 Universal Hybrid NMT + LLM)
+    // Progressive Fast-First-Screen Strategy (v2.2.0 Universal Hybrid NMT + Contextual LLM)
     autoTranslate: true,
-    autoGeminiRefinement: false,
-    useFastNmt: true,                    // Instant 0.3s NMT pass + automatic fallback on LLM 429/503
+    autoGeminiRefinement: true,
+    useFastNmt: true,                    // Instant 0.3s NMT pass + contextual LLM refinement
     translateBackground: true,
     conserveLargePages: true, // Only visible and near-screen segments on very large pages.
     pauseBackgroundInHiddenTab: true,
@@ -490,9 +490,6 @@
 
     // Per-domain settings
     disabledDomains: [],
-
-    // Site adapters
-    enableAtHomeAdapter: true,
 
     // UI
     uiCollapsed: false,
@@ -671,7 +668,7 @@
     CYRILLIC_RE: /[\u0400-\u04FF]/,
     JP_PUNCT_RE: /[\u3000-\u303F\uFF01-\uFF60]/,
     JP_CHARS_RE: /[円万駅畳坪階築賃敷礼割抜税込歩㎡]/,
-    CN_ONLY_HINT_RE: /[这那你我们她它们没很么着过吧呢吗]/g,
+    CN_ONLY_HINT_RE: /[这那你我们她它们没很么着过吧呢吗阳装]/g,
 
     SKIP_SELECTOR: [
       'script', 'style', 'noscript', 'textarea', 'pre', 'code',
@@ -806,7 +803,7 @@
         if (cnHints >= 1) return false;
 
         if (this.JP_CHARS_RE.test(trimmed)) return true;
-        if (cjk <= 10 && (pageIsJapanese || (typeof State !== 'undefined' && State.detection?.isJapanese))) {
+        if (pageIsJapanese || (typeof State !== 'undefined' && State.detection?.isJapanese)) {
           return true;
         }
       }
@@ -913,6 +910,18 @@
     },
 
     extractText(el, ignoreOrigAttr = false) {
+      if (!el) return '';
+      if (!ignoreOrigAttr && this._extractCache?.has(el)) {
+        return this._extractCache.get(el);
+      }
+      const result = this._extractTextRaw(el, ignoreOrigAttr);
+      if (!ignoreOrigAttr && this._extractCache) {
+        this._extractCache.set(el, result);
+      }
+      return result;
+    },
+
+    _extractTextRaw(el, ignoreOrigAttr = false) {
       if (!el) return '';
       const tag = (el.tagName || '').toUpperCase();
 
@@ -1181,9 +1190,9 @@
       // A nested link, control, image, hidden annotation or block needs its own lifecycle.
       if (el.children?.length && el.closest?.('a,button,[role="button"],h1,h2,h3') &&
           /^(SPAN|A|BUTTON|DIV|H[123])$/.test(tag) &&
-          !el.querySelector('*:not(span,strong,b,em,small,br)') &&
           !el.querySelector('[hidden],[aria-hidden],[role],[tabindex],[onclick]') &&
           Array.from(el.querySelectorAll('*')).every(child => {
+            if (!/^(SPAN|STRONG|B|EM|SMALL|BR)$/.test((child.tagName || '').toUpperCase())) return false;
             if (typeof getComputedStyle !== 'function') return true;
             const style = getComputedStyle(child);
             if (style.display === 'none' || style.visibility === 'hidden') return false;
@@ -1314,60 +1323,65 @@
         candidates.push(...Array.from(rootNode.querySelectorAll(this.CANDIDATE_SELECTOR)));
       }
 
-      for (const el of candidates) {
-        if (count >= limit) break;
-        if (this.elementToId.has(el)) continue;
-        if (!this.shouldCollectElement(el, pageIsJapanese)) continue;
+      this._extractCache = new WeakMap();
+      try {
+        for (const el of candidates) {
+          if (count >= limit) break;
+          if (this.elementToId.has(el)) continue;
+          if (!this.shouldCollectElement(el, pageIsJapanese)) continue;
 
-        const text = this.extractText(el);
-        if (!text) continue;
-        if (text.length < 2) {
-          const isSingleCurrencyLabel = text === '円' &&
-            Boolean(el.previousElementSibling?.tagName === 'INPUT' || el.parentElement?.querySelector?.('input'));
-          const isShortStatusLabel = /^(無|有|要|可|満|空)$/.test(text) &&
-            /^(TD|TH|DT|DD|BUTTON|A|LABEL|SPAN)$/.test(el.tagName || '');
-          const isWeekdayHeader = /^[日月火水木金土]$/.test(text) && (() => {
-            const container = el.closest?.('tr,thead,[role="row"]') || el.parentElement;
-            const scope = container?.parentElement || container;
-            if (!scope?.children && !scope?.querySelectorAll) return false;
-            const siblings = scope.querySelectorAll ? Array.from(scope.querySelectorAll('th,td,span,div,li,[role="columnheader"]')) : Array.from(container.children || []);
-            let wkCount = 0;
-            for (const sib of siblings) {
-              const st = (sib.textContent || '').trim();
-              if (/^[日月火水木金土]$/.test(st)) wkCount++;
-              if (wkCount >= 3) return true;
-            }
-            return false;
-          })();
-          if (!isSingleCurrencyLabel && !isShortStatusLabel && !isWeekdayHeader) continue;
+          const text = this.extractText(el);
+          if (!text) continue;
+          if (text.length < 2) {
+            const isSingleCurrencyLabel = text === '円' &&
+              Boolean(el.previousElementSibling?.tagName === 'INPUT' || el.parentElement?.querySelector?.('input'));
+            const isShortStatusLabel = /^(無|有|要|可|満|空)$/.test(text) &&
+              /^(TD|TH|DT|DD|BUTTON|A|LABEL|SPAN)$/.test(el.tagName || '');
+            const isWeekdayHeader = /^[日月火水木金土]$/.test(text) && (() => {
+              const container = el.closest?.('tr,thead,[role="row"]') || el.parentElement;
+              const scope = container?.parentElement || container;
+              if (!scope?.children && !scope?.querySelectorAll) return false;
+              const siblings = scope.querySelectorAll ? Array.from(scope.querySelectorAll('th,td,span,div,li,[role="columnheader"]')) : Array.from(container.children || []);
+              let wkCount = 0;
+              for (const sib of siblings) {
+                const st = (sib.textContent || '').trim();
+                if (/^[日月火水木金土]$/.test(st)) wkCount++;
+                if (wkCount >= 3) return true;
+              }
+              return false;
+            })();
+            if (!isSingleCurrencyLabel && !isShortStatusLabel && !isWeekdayHeader) continue;
+          }
+
+          if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) continue;
+          if (LanguageDetector.isCyrillicText(text)) continue;
+
+          count++;
+          const id = this._nextId();
+          const segment = {
+            id,
+            element: el,
+            sourceText: text,
+            role: this.detectRole(el),
+            state: 'discovered',
+            translation: null,
+            renderMode: null,
+            resolvedVia: null,
+            nmtDraft: false,
+            discoveredAt: Date.now(),
+            error: null,
+            priority: 'background',
+            retries: 0,
+            lastAttempt: 0,
+          };
+
+          this.segments.set(id, segment);
+          this.elementToId.set(el, id);
+          el.setAttribute(`data-${CSS_PREFIX}id`, id);
+          newIds.push(id);
         }
-
-        if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) continue;
-        if (LanguageDetector.isCyrillicText(text)) continue;
-
-        count++;
-        const id = this._nextId();
-        const segment = {
-          id,
-          element: el,
-          sourceText: text,
-          role: this.detectRole(el),
-          state: 'discovered',
-          translation: null,
-          renderMode: null,
-          resolvedVia: null,
-          nmtDraft: false,
-          discoveredAt: Date.now(),
-          error: null,
-          priority: 'background',
-          retries: 0,
-          lastAttempt: 0,
-        };
-
-        this.segments.set(id, segment);
-        this.elementToId.set(el, id);
-        el.setAttribute(`data-${CSS_PREFIX}id`, id);
-        newIds.push(id);
+      } finally {
+        this._extractCache = null;
       }
 
       if (newIds.length > 0) {
@@ -1475,6 +1489,8 @@
     _prefetchObserver: null,
     _mutationObserver: null,
     _scrollListenerBound: false,
+    _revealListenersBound: false,
+    _revealHandler: null,
     _scrollTimer: null,
     _visibleIds: new Set(),
     _prefetchIds: new Set(),
@@ -1485,6 +1501,9 @@
     _onNewSegments: null,
 
     init(onNewSegments) {
+      if (this._viewportObserver) { this._viewportObserver.disconnect(); this._viewportObserver = null; }
+      if (this._prefetchObserver) { this._prefetchObserver.disconnect(); this._prefetchObserver = null; }
+      if (this._mutationObserver) { this._mutationObserver.disconnect(); this._mutationObserver = null; }
       this._onNewSegments = onNewSegments;
       this._setupIntersectionObservers();
       this._setupMutationObserver();
@@ -1542,8 +1561,12 @@
             this._lastSparseScan = Date.now();
             this._scheduleScan(180);
           }
-          RequestQueue.scheduleVisibleRefinement();
-          UI.updateContextStatus();
+          if (typeof RequestQueue !== 'undefined' && typeof RequestQueue.scheduleVisibleRefinement === 'function') {
+            RequestQueue.scheduleVisibleRefinement();
+          }
+          if (typeof UI !== 'undefined' && typeof UI.updateContextStatus === 'function') {
+            UI.updateContextStatus();
+          }
         }, 80);
       }, { passive: true });
     },
@@ -1608,7 +1631,9 @@
         if (changed && this._onNewSegments) {
           this._onNewSegments([]);
         }
-        UI.updateContextStatus();
+        if (typeof UI !== 'undefined' && typeof UI.updateContextStatus === 'function') {
+          UI.updateContextStatus();
+        }
       }, {
         rootMargin: '40px 0px 80px 0px',
         threshold: [0, 0.01],
@@ -1671,7 +1696,9 @@
     },
 
     _setupRevealListeners() {
-      const rescan = event => {
+      if (this._revealListenersBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+      this._revealListenersBound = true;
+      this._revealHandler = event => {
         if (!State.active || event.target.closest?.(SegmentCollector.OWN_SELECTOR)) return;
         const target = event.target;
         const menu = target.closest?.('nav,[role="navigation"],[role="menu"],[role="tablist"],[aria-expanded],details,[class*="menu"],[class*="filter"],[class*="accordion"],[class*="dropdown"]');
@@ -1691,7 +1718,7 @@
         if (this._pendingDirtyRoots.size) this._scheduleTargetedScan(event.type === 'click' ? 150 : 80);
       };
       for (const type of ['pointerover', 'focusin', 'click', 'toggle']) {
-        document.addEventListener(type, rescan, true);
+        document.addEventListener(type, this._revealHandler, true);
       }
     },
 
@@ -1740,19 +1767,21 @@
             }
           } else if (mutation.type === 'attributes') {
             const el = mutation.target;
-            if (el.closest?.(SegmentCollector.OWN_SELECTOR + ',[hidden],[aria-hidden="true"]')) continue;
             if (mutation.attributeName === 'class' || mutation.attributeName === 'style') {
               if (/^(BR|RT|RP|SUP|SUB)$/.test(el.tagName || '')) continue;
-              if (el.classList?.contains(`${CSS_PREFIX}tooltip-open`) || el.classList?.contains(`${CSS_PREFIX}has-tooltip`)) continue;
-              if (el.closest?.(`[data-${CSS_PREFIX}state="translated"],[data-${CSS_PREFIX}orig-text],[data-${CSS_PREFIX}layout-fallback]`)) continue;
               const nowTs = Date.now();
               if (nowTs - (this._attrScanCooldown.get(el) || 0) < 1000) continue;
+              if (el.classList?.contains(`${CSS_PREFIX}tooltip-open`) || el.classList?.contains(`${CSS_PREFIX}has-tooltip`)) continue;
+              if (el.closest?.(SegmentCollector.OWN_SELECTOR + ',[hidden],[aria-hidden="true"]')) continue;
+              if (el.closest?.(`[data-${CSS_PREFIX}state="translated"],[data-${CSS_PREFIX}orig-text],[data-${CSS_PREFIX}layout-fallback]`)) continue;
               const rect = el.getBoundingClientRect?.();
               if (!rect?.width || !rect?.height) continue;
               const hasUntranslated = !el.hasAttribute?.(`data-${CSS_PREFIX}id`) ||
                 Boolean(el.querySelector?.(`[data-${CSS_PREFIX}state="discovered"]`));
               if (!hasUntranslated) continue;
               this._attrScanCooldown.set(el, nowTs);
+            } else if (el.closest?.(SegmentCollector.OWN_SELECTOR + ',[hidden],[aria-hidden="true"]')) {
+              continue;
             }
             this._pendingDirtyRoots.add(el);
             for (const id of (el.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean)) {
@@ -1915,23 +1944,30 @@
         }
       }
 
-      if (visible.length > 1) {
-        visible.sort((a, b) => this._getVisualSortRank(a) - this._getVisualSortRank(b));
-      }
-      if (prefetch.length > 1) {
-        prefetch.sort((a, b) => this._getVisualSortRank(a) - this._getVisualSortRank(b));
-      }
-      if (background.length > 1) {
-        background.sort((a, b) => this._getVisualSortRank(a) - this._getVisualSortRank(b));
-      }
+      const sortByRank = (arr) => {
+        if (arr.length <= 1) return;
+        const ranks = new Map();
+        for (const seg of arr) ranks.set(seg.id, this._getVisualSortRank(seg));
+        arr.sort((a, b) => ranks.get(a.id) - ranks.get(b.id));
+      };
+      sortByRank(visible);
+      sortByRank(prefetch);
+      sortByRank(background);
 
       return [...visible, ...prefetch, ...background];
     },
 
     destroy() {
-      if (this._viewportObserver) this._viewportObserver.disconnect();
-      if (this._prefetchObserver) this._prefetchObserver.disconnect();
-      if (this._mutationObserver) this._mutationObserver.disconnect();
+      if (this._viewportObserver) { this._viewportObserver.disconnect(); this._viewportObserver = null; }
+      if (this._prefetchObserver) { this._prefetchObserver.disconnect(); this._prefetchObserver = null; }
+      if (this._mutationObserver) { this._mutationObserver.disconnect(); this._mutationObserver = null; }
+      if (this._revealListenersBound && this._revealHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        for (const type of ['pointerover', 'focusin', 'click', 'toggle']) {
+          document.removeEventListener(type, this._revealHandler, true);
+        }
+        this._revealListenersBound = false;
+        this._revealHandler = null;
+      }
       this._visibleIds.clear();
       this._prefetchIds.clear();
       this._pendingDirtyRoots.clear();
@@ -2461,7 +2497,7 @@
       ['北千住', 'Кита-Сэндзю'], ['錦糸町', 'Кинситё'], ['両国', 'Рёгоку'],
       ['浅草', 'Асакуса'], ['押上', 'Осиагэ'], ['門前仲町', 'Мондзэн-Накатё'],
       ['豊洲', 'Тоёсу'], ['月島', 'Цукисима'], ['銀座', 'Гиндза'],
-      ['日本橋', 'Нихоombаси'], ['大手町', 'Отэмати'], ['飯田橋', 'Иидабаси'],
+      ['日本橋', 'Нихомбаси'], ['大手町', 'Отэмати'], ['飯田橋', 'Иидабаси'],
       ['市ケ谷', 'Итигая'], ['四ツ谷', 'Ёцуя'], ['御茶ノ水', 'Отяномидзу'],
       ['水道橋', 'Суйдобаси'], ['後楽園', 'Коракуэн'], ['茗荷谷', 'Мёгадани'],
       ['護国寺', 'Гококудзи'], ['江戸川橋', 'Эдогавабаси'], ['神楽坂', 'Кагурадзака'],
@@ -2810,22 +2846,6 @@
 
       return null;
     },
-
-    translateBatch(segments) {
-      const hits = new Map();
-      const remaining = [];
-
-      for (const seg of segments) {
-        const translation = this.lookup(seg.sourceText);
-        if (translation) {
-          hits.set(seg.id, translation);
-          continue;
-        }
-        remaining.push(seg);
-      }
-
-      return { hits, remaining };
-    },
   };
 
 
@@ -3101,126 +3121,15 @@
 
   const AZURE_URL = 'https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&from=ja&to=ru';
   const AZURE_KEY_STORAGE = 'jrt_azure_translator_key';
+  const AZURE_NMT_CACHE_MODEL = 'azure-nmt';
   // Optional key for a private family copy. Leave empty in the project template.
   const AZURE_PERSONAL_KEY = '';
   const AZURE_REGION = 'northeurope';
 
   const FastNMTClient = {
-    _pausedUntil: 0,
-    _consecutiveErrors: 0,
-    _consecutiveSuccesses: 0,
-    _inFlightCount: 0,
-    _lastRequestAt: 0,
     MAX_BATCH_ITEMS: 20,
-    MAX_BATCH_CHARS: 1600,
-    MIN_SPACING_MS: 250,
-    NMT_STATE_KEY: STORAGE_PREFIX + 'nmt_state',
-    FINAL_UI_ROLES: new Set(['button', 'navigation', 'option', 'placeholder', 'label']),
-
-    isAvailable() {
-      if (!hasGMxhr) return false;
-      if (typeof State !== 'undefined' && State.settings?.useFastNmt === false) return false;
-      return Date.now() >= this._pausedUntil;
-    },
-
-    async loadState() {
-      if (!hasGMgetValue) return;
-      try {
-        const raw = await GM.getValue(this.NMT_STATE_KEY, null);
-        if (raw) {
-          const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-          if (parsed && typeof parsed === 'object') {
-            if (typeof parsed.pausedUntil === 'number' && parsed.pausedUntil > Date.now()) {
-              this._pausedUntil = parsed.pausedUntil;
-            }
-            if (typeof parsed.consecutiveErrors === 'number') {
-              this._consecutiveErrors = parsed.consecutiveErrors;
-            }
-          }
-        }
-      } catch {}
-    },
-
-    async _persistState() {
-      if (!hasGMsetValue) return;
-      try {
-        await GM.setValue(this.NMT_STATE_KEY, JSON.stringify({
-          pausedUntil: this._pausedUntil,
-          consecutiveErrors: this._consecutiveErrors,
-        }));
-      } catch {}
-    },
-
-    recordFailure(status = 0, now = Date.now()) {
-      this._consecutiveErrors++;
-      this._consecutiveSuccesses = 0;
-      const pauseMs = this._consecutiveErrors === 1
-        ? 30000
-        : (this._consecutiveErrors === 2 ? 120000 : 300000);
-      this._pausedUntil = now + pauseMs;
-      Telemetry.logEvent('nmt_circuit_breaker', {
-        status,
-        consecutiveErrors: this._consecutiveErrors,
-        pauseSec: Math.round(pauseMs / 1000),
-      });
-      this._persistState();
-      return pauseMs;
-    },
-
-    recordSuccess() {
-      this._consecutiveSuccesses++;
-      if (this._consecutiveSuccesses >= 2 || this._consecutiveErrors === 1) {
-        this._consecutiveErrors = 0;
-        this._pausedUntil = 0;
-        this._persistState();
-      }
-    },
-
-    /**
-     * Determines if a segment on any Japanese website is a short UI control/navigation label
-     * where NMT + Glossary Pre-Injection is final (saving LLM tokens), vs. a heading, table-cell,
-     * or prose paragraph that should still be refined by LLM in the background.
-     */
-    isSimpleForNmtFinal(seg) {
-      const text = (seg?.sourceText || '').trim();
-      if (!text || text.length > 26) return false;
-      // Any segment with complex conditions, negations, or currency/contract clauses must be verified by LLM
-      if (/[。！？※]|場合|ただし|別途|注意|不可|禁止|限り|未満|以上|以下|消費税|違約金|解約|保証|償却|敷引/.test(text)) {
-        return false;
-      }
-      const role = seg?.role || 'text';
-      return this.FINAL_UI_ROLES.has(role);
-    },
-
-    /**
-     * Pre-injects exact Russian terminology for ambiguous Japanese terms and 億/万-numbers
-     * before sending to NMT so NMT never confuses 敷金 and 礼金, never leaks kanji in parentheses,
-     * and never miscalculates 万/億.
-     */
-    preprocessForNmt(jaText) {
-      if (!jaText) return '';
-      let s = jaText.replace(/[\r\n]+/g, ' ').trim();
-      // Normalize full-width digits before currency pre-injection
-      s = s.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
-      s = s.replace(/(\d+(?:\.\d+)?)億(?:\s*(\d+(?:\.\d+)?)万)?(\d[\d,]*)?円/g, (_, oku, man, rem) => {
-        const v = Math.round(
-          parseFloat(oku) * 100000000 +
-          (man ? parseFloat(man) * 10000 : 0) +
-          (rem ? parseInt(rem.replace(/,/g, ''), 10) : 0)
-        );
-        return `${v.toLocaleString('ru-RU').replace(/\u00A0/g, ' ')} иен`;
-      });
-      s = s.replace(/(\d+(?:\.\d+)?)万(\d[\d,]*)?円/g, (_, man, rem) => {
-        const v = Math.round(parseFloat(man) * 10000 + (rem ? parseInt(rem.replace(/,/g, ''), 10) : 0));
-        return `${v.toLocaleString('ru-RU').replace(/\u00A0/g, ' ')} иен`;
-      });
-      s = s.replace(/敷金/g, 'возвратный залог')
-           .replace(/礼金/g, 'невозвратный взнос')
-           .replace(/保証金/g, 'гарантийный депозит')
-           .replace(/敷引/g, 'удержание из депозита')
-           .replace(/仲介手数料/g, 'комиссия агенту');
-      return s;
-    },
+    MAX_BATCH_CHARS: 2400,
+    MAX_SINGLE_TEXT_CHARS: 9500,
 
     async getAzureKey() {
       const savedKey = await GM.getValue(AZURE_KEY_STORAGE, '');
@@ -3230,7 +3139,7 @@
     async translateBatch(segments, candidateKey) {
       const key = candidateKey ?? await this.getAzureKey();
       if (!key) return { status: 'Сохраните ключ Azure Translator', blocked: true };
-      const items = segments.map(s => ({ Text: s.sourceText }));
+      const items = segments.map(s => ({ Text: String(s.sourceText || '').slice(0, this.MAX_SINGLE_TEXT_CHARS) }));
       const sourceChars = items.reduce((sum, item) => sum + Array.from(item.Text).length, 0);
       const start = Date.now();
       let response;
@@ -3727,16 +3636,6 @@
     },
 
     /**
-     * Formats a batch of segments into the ultra-compact line-delimited protocol `[u001] Текст`
-     * (~35-45% fewer tokens than full JSON objects and immune to JSON syntax truncation).
-     */
-    formatCompactLineBatch(segments) {
-      return (segments || [])
-        .map(s => `[${s.id}] ${(s.sourceText || '').replace(/[\r\n]+/g, ' ').trim()}`)
-        .join('\n');
-    },
-
-    /**
      * Multi-Format & Salvage Parser (v2.0.0 Stage 3):
      * Supports:
      * 1. Compact Line-Delimited Format: `[u001] Перевод` or `u001: Перевод` or `u001 | Перевод`
@@ -3834,7 +3733,7 @@
         try {
           let currentGroqModel = (primaryModel || '').replace(/^groq:/i, '') || DEFAULT_GROQ_MODEL;
           const payloadOpts = { contextual: meta.contextual };
-          if (/^qwen\//i.test(currentGroqModel) && typeof RequestQueue !== 'undefined') {
+          if (/^qwen\//i.test(currentGroqModel) && typeof RequestQueue !== 'undefined' && typeof RequestQueue.getRecentOutputTokensForModel === 'function') {
             const usedOtpm = RequestQueue.getRecentOutputTokensForModel('groq:' + currentGroqModel, Date.now(), meta.excludeReservationId);
             if (usedOtpm > 0) {
               payloadOpts.maxTokensCap = Math.max(160, 920 - usedOtpm);
@@ -3843,12 +3742,12 @@
           let groqPayload = this.buildGroqPayload(segments, currentGroqModel, payloadOpts);
           let resp = await this._requestGroq(activeKey, groqPayload, meta.timeoutMs);
 
-          if (!meta.singleRequest && resp.status === 400 && (groqPayload.reasoning_format || groqPayload.reasoning_effort)) {
+          if (resp.status === 400 && (groqPayload.reasoning_format || groqPayload.reasoning_effort)) {
             const errMsg = (this._safeParseJSON(resp.responseText)?.error?.message || '').toLowerCase();
             if (errMsg.includes('reasoning') || errMsg.includes('unknown field') || errMsg.includes('invalid')) {
               this._reasoningUnsupportedModels.add(currentGroqModel.toLowerCase());
               groqPayload = this.buildGroqPayload(segments, currentGroqModel, { ...payloadOpts, omitReasoningParams: true });
-              resp = await this._requestGroq(activeKey, groqPayload);
+              resp = await this._requestGroq(activeKey, groqPayload, meta.timeoutMs);
             }
           }
 
@@ -3864,8 +3763,8 @@
               );
               if (candidates.length > 0) {
                 currentGroqModel = candidates[0];
-                groqPayload = this.buildGroqPayload(segments, currentGroqModel);
-                resp = await this._requestGroq(activeKey, groqPayload);
+                groqPayload = this.buildGroqPayload(segments, currentGroqModel, payloadOpts);
+                resp = await this._requestGroq(activeKey, groqPayload, meta.timeoutMs);
                 if (resp.status >= 200 && resp.status < 300 && settings) {
                   settings.model = 'groq:' + currentGroqModel;
                 }
@@ -3877,7 +3776,7 @@
           // If Groq rejected JSON generation with HTTP 400 (`Failed to generate JSON`) and salvage found 0 items, retry once without strict json_object mode
           if (!meta.singleRequest && !parsed.success && resp.status === 400 && /failed to generate json|json_validate_failed/i.test(parsed.error || '')) {
             groqPayload = this.buildGroqPayload(segments, currentGroqModel, { ...payloadOpts, omitJsonObjectFormat: true });
-            resp = await this._requestGroq(activeKey, groqPayload);
+            resp = await this._requestGroq(activeKey, groqPayload, meta.timeoutMs);
             parsed = this._parseGroqResponse(resp, segments);
           }
 
@@ -3979,10 +3878,23 @@
             });
 
             const fallbackUrl = GEMINI_BASE_URL + encodeURIComponent(fallbackModel) + ':generateContent';
-            const fallbackPayload = this.buildPayload(segments, settings, { modelOverride: fallbackModel });
+            const fallbackPayload = this.buildPayload(segments, settings, {
+              modelOverride: fallbackModel,
+              contextual: meta.contextual,
+            });
 
             const tFallback = Date.now();
-            const fallbackResp = await this._request(fallbackUrl, activeKey, fallbackPayload);
+            let fallbackResp = await this._request(fallbackUrl, activeKey, fallbackPayload, meta.timeoutMs);
+
+            if (fallbackResp.status === 400 && fallbackPayload.generationConfig?.thinkingConfig) {
+              this._thinkingUnsupportedModels.add(fallbackModel.toLowerCase());
+              const noThinkFallbackPayload = this.buildPayload(segments, settings, {
+                modelOverride: fallbackModel,
+                contextual: meta.contextual,
+                omitThinkingConfig: true,
+              });
+              fallbackResp = await this._request(fallbackUrl, activeKey, noThinkFallbackPayload, meta.timeoutMs);
+            }
 
             if (fallbackResp.status === 404 || fallbackResp.status === 400 || fallbackResp.status === 403) {
               this._unavailableModels.add(fallbackModel.toLowerCase());
@@ -4410,31 +4322,14 @@
 
   const RequestQueue = {
     _paused: false,
-    _pauseUntil: 0,
-    _concurrentCount: 0,
-    _inProcessNext: false,
-    _processTimer: null,
-    _retryCount: 0,
-    _maxRetries: 4,
-    _dailyQuotaExhausted: false,
     _navigationEpoch: 0,
     _recentReqTimestamps: [],
-    _recentOutputTokens: [],
-    _resSeq: 0,
-    _lastRateHeaders: null,
-    _enqueuedAtMap: new Map(),
-    _wave0SentForPage: false,
-    _checkingSharedCooldown: false,
-    _batchItemCaps: Object.create(null),
+    _azureInFlight: 0,
+    _azureBlocked: false,
+    _azureResume: 0,
+    _azureFailures: 0,
 
-    RECENT_REQS_KEY: STORAGE_PREFIX + 'recent_reqs',
-
-    _bucket: {
-      tokens: 3,
-      maxTokens: 3,
-      lastRefill: Date.now(),
-      ratePerMs: 12 / 60000,
-    },
+    ACTIVE_LEASE_KEY: STORAGE_PREFIX + 'active_lease',
 
     stats: {
       requestsSent: 0,
@@ -4452,121 +4347,14 @@
 
     init(settings) {
       const rpm = Math.max(0.1, parseFloat(settings?.rpm) || DEFAULT_SETTINGS.rpm);
-      const isGroq = typeof GeminiClient !== 'undefined' && GeminiClient.isGroqModel(settings?.model, settings?.groqApiKey);
-      this._bucket.ratePerMs = rpm / 60000;
-      this._bucket.maxTokens = Math.max(1, parseInt(settings?.burstSize, 10) || (isGroq ? 5 : DEFAULT_SETTINGS.burstSize));
-      this._bucket.tokens = this._bucket.maxTokens;
-      this._bucket.lastRefill = Date.now();
-      // Parallel requests to the same limited account frequently race into TPM 429.
-      this._maxConcurrent = 1;
       this._rpmLimit = rpm;
       this._paused = false;
-      this._pauseUntil = 0;
-      this._dailyQuotaExhausted = false;
-      this._inProcessNext = false;
-      this._checkingSharedCooldown = false;
       this._recentReqTimestamps = this._recentReqTimestamps.filter(ts => ts > Date.now() - 60000);
-      this._recentOutputTokens = this._recentOutputTokens.filter(e => e.ts > Date.now() - 60000);
-      this._wave0SentForPage = false;
-    },
-
-    _recordOutputTokens(outTokens, model, now = Date.now()) {
-      const cutoff = now - 60000;
-      this._recentOutputTokens = this._recentOutputTokens.filter(e => e.ts > cutoff);
-      if (outTokens > 0) {
-        this._recentOutputTokens.push({ ts: now, tokens: outTokens, model: String(model || '').toLowerCase() });
-      }
     },
 
     /**
-     * Pre-flight output token reservation so any concurrent or immediate follow-up budget check
-     * accounts for in-flight estimated output tokens before the HTTP response returns.
-     */
-    reserveOutputTokens(estimatedTokens, model, now = Date.now()) {
-      const cutoff = now - 60000;
-      this._recentOutputTokens = this._recentOutputTokens.filter(e => e.ts > cutoff);
-      const resId = 'res_' + (++this._resSeq);
-      const tokens = Math.max(0, Math.ceil(estimatedTokens || 0));
-      if (tokens > 0) {
-        this._recentOutputTokens.push({
-          id: resId,
-          ts: now,
-          tokens,
-          model: String(model || '').toLowerCase(),
-          reserved: true,
-        });
-      }
-      return resId;
-    },
-
-    finalizeReservedTokens(resId, actualTokens, model, now = Date.now()) {
-      const cutoff = now - 60000;
-      this._recentOutputTokens = this._recentOutputTokens.filter(e => e.ts > cutoff && e.id !== resId);
-      if (actualTokens > 0) {
-        this._recentOutputTokens.push({
-          ts: now,
-          tokens: actualTokens,
-          model: String(model || '').toLowerCase(),
-        });
-      }
-    },
-
-    getRecentOutputTokensForModel(model, now = Date.now(), excludeReservationId = null) {
-      const cutoff = now - 60000;
-      const m = String(model || '').toLowerCase();
-      this._recentOutputTokens = this._recentOutputTokens.filter(e => e.ts > cutoff);
-      return this._recentOutputTokens
-        .filter(e => (!m || e.model === m) && (!excludeReservationId || e.id !== excludeReservationId))
-        .reduce((sum, e) => sum + e.tokens, 0);
-    },
-
-    /**
-     * Stage 3: Dynamically adapts batchMaxItems and batchMaxChars before dispatching so:
-     * 1) Qwen (`groq:qwen/*`) never exceeds its hidden 1,000 OTPM (Output Tokens Per Minute) cap;
-     * 2) Any Groq model with low `x-ratelimit-remaining-tokens` scales down the batch instead of hitting 429.
-     */
-    adaptBatchLimitsToBudget(model, maxItems, maxChars, now = Date.now()) {
-      let adaptedItems = maxItems;
-      let adaptedChars = maxChars;
-      const m = String(model || '').toLowerCase();
-
-      // 1. Check Qwen 1,000 OTPM sliding 60-second window
-      if (m.includes('qwen/')) {
-        const usedOtpm = this.getRecentOutputTokensForModel(m, now);
-        const remainingOtpm = Math.max(0, 920 - usedOtpm);
-        if (remainingOtpm < 160 && this._recentOutputTokens.length > 0) {
-          const oldest = this._recentOutputTokens.find(e => e.model === m) || this._recentOutputTokens[0];
-          const waitMs = Math.max(400, (oldest.ts + 60200) - now);
-          return { maxItems: adaptedItems, maxChars: adaptedChars, waitMs };
-        }
-        if (remainingOtpm < 500) {
-          adaptedChars = Math.min(adaptedChars, Math.max(180, Math.floor(remainingOtpm * 0.75)));
-          adaptedItems = Math.min(adaptedItems, Math.max(3, Math.floor(remainingOtpm / 35)));
-        }
-      }
-
-      // 2. Check Groq x-ratelimit-remaining-tokens header if fresh (< 45s old)
-      if (this._lastRateHeaders && this._lastRateHeaders.model === model && (now - this._lastRateHeaders.updatedAt) < 45000) {
-        const remTok = this._lastRateHeaders.remainingTokens;
-        if (remTok !== null && remTok < 1400) {
-          adaptedChars = Math.min(adaptedChars, Math.max(200, Math.floor(remTok * 0.55)));
-          adaptedItems = Math.min(adaptedItems, Math.max(3, Math.floor(remTok / 55)));
-        }
-      }
-
-      return { maxItems: adaptedItems, maxChars: adaptedChars, waitMs: 0 };
-    },
-
-    _cooldownKey(model) {
-      return STORAGE_PREFIX + 'cooldown_' + String(model || '').toLowerCase();
-    },
-
-    ACTIVE_LEASE_KEY: STORAGE_PREFIX + 'active_lease',
-
-    /**
-     * Stage 4: Cross-Tab Active-Request Lease via GM Storage (`jrt_active_lease`).
-     * Prevents multiple open tabs across different Japanese domains from firing concurrent LLM requests
-     * in the same 2.2-second window (which would trigger Groq/Gemini burst TPM/RPM 429s).
+     * Cross-Tab Active-Request Lease via GM Storage (`jrt_pilot_active_lease`).
+     * Prevents multiple open tabs across different Japanese domains from firing concurrent LLM requests.
      */
     async _acquireCrossTabLease(tabId = Telemetry._tabId, now = Date.now(), ttlMs = 2200, strict = false) {
       if (!hasGMgetValue || !hasGMsetValue) return { acquired: true, waitMs: 0 };
@@ -4604,110 +4392,16 @@
       } catch {}
     },
 
-    async _getSharedCooldown(model) {
-      if (!hasGMgetValue) return 0;
-      try { return Number(await GM.getValue(this._cooldownKey(model), 0)) || 0; }
-      catch { return 0; }
-    },
-
-    async _saveSharedCooldown(model, until) {
-      if (!hasGMsetValue) return;
-      try {
-        const previous = await this._getSharedCooldown(model);
-        await GM.setValue(this._cooldownKey(model), Math.max(previous, until));
-      } catch {}
-    },
-
-    async loadCrossPageRateState() {
-      if (IS_NODE_TEST || !hasGMgetValue) return;
-      try {
-        const raw = await GM.getValue(this.RECENT_REQS_KEY, null);
-        if (raw) {
-          const arr = JSON.parse(raw);
-          const cutoff = Date.now() - 60000;
-          if (Array.isArray(arr)) {
-            this._recentReqTimestamps = arr.filter(ts => typeof ts === 'number' && ts > cutoff);
-          }
-        }
-      } catch {}
-    },
-
-    async _recordRequestTimestamp(now = Date.now()) {
+    _recordRecentRequest(now = Date.now()) {
       const cutoff = now - 60000;
       this._recentReqTimestamps = this._recentReqTimestamps.filter(ts => ts > cutoff);
       this._recentReqTimestamps.push(now);
-      if (!IS_NODE_TEST && hasGMsetValue) {
-        try {
-          await GM.setValue(this.RECENT_REQS_KEY, JSON.stringify(this._recentReqTimestamps));
-        } catch {}
-      }
     },
 
     _getRecentRequestCount(now = Date.now()) {
       const cutoff = now - 60000;
       this._recentReqTimestamps = this._recentReqTimestamps.filter(ts => ts > cutoff);
       return this._recentReqTimestamps.length;
-    },
-
-    _timeUntilSlidingWindowFree(now = Date.now(), customMaxRpm = null) {
-      const maxRpm = customMaxRpm !== null ? customMaxRpm : Math.ceil(this._rpmLimit || DEFAULT_SETTINGS.rpm);
-      if (maxRpm < 1) return 0;
-      const count = this._getRecentRequestCount(now);
-      if (count < maxRpm) return 0;
-      const idx = Math.max(0, count - maxRpm);
-      const oldestRelevant = this._recentReqTimestamps[idx] || this._recentReqTimestamps[0];
-      return Math.max(50, (oldestRelevant + 60200) - now);
-    },
-
-    _refillBucket(now = Date.now()) {
-      const elapsed = Math.max(0, now - this._bucket.lastRefill);
-      this._bucket.tokens = Math.min(
-        this._bucket.maxTokens,
-        this._bucket.tokens + elapsed * this._bucket.ratePerMs
-      );
-      this._bucket.lastRefill = now;
-    },
-
-    _tryConsume(now = Date.now(), isVisiblePriority = false) {
-      const maxRpm = Math.ceil(this._rpmLimit || DEFAULT_SETTINGS.rpm);
-      if (this._timeUntilSlidingWindowFree(now, maxRpm) > 0) return false;
-
-      // Reserve 4 RPM slots for visible first-screen translation across tabs so background tabs never starve a newly opened page!
-      if (!isVisiblePriority && maxRpm >= 8) {
-        const bgCeiling = Math.max(4, maxRpm - 4);
-        if (this._timeUntilSlidingWindowFree(now, bgCeiling) > 0) {
-          return false;
-        }
-      }
-
-      this._refillBucket(now);
-
-      if (isVisiblePriority && maxRpm >= 6 && this._getRecentRequestCount(now) < maxRpm) {
-        this._bucket.tokens = Math.max(0, this._bucket.tokens - 1);
-        return true;
-      }
-
-      if (this._bucket.tokens >= 1) {
-        this._bucket.tokens -= 1;
-        return true;
-      }
-      return false;
-    },
-
-    _timeUntilToken(now = Date.now(), isVisiblePriority = false) {
-      const maxRpm = Math.ceil(this._rpmLimit || DEFAULT_SETTINGS.rpm);
-      const effectiveCeiling = (!isVisiblePriority && maxRpm >= 8) ? Math.max(4, maxRpm - 4) : maxRpm;
-      const winWait = this._timeUntilSlidingWindowFree(now, effectiveCeiling);
-
-      if (isVisiblePriority && maxRpm >= 6 && this._getRecentRequestCount(now) < maxRpm) {
-        return winWait;
-      }
-
-      this._refillBucket(now);
-      const bucketWait = this._bucket.tokens >= 1
-        ? 0
-        : Math.ceil((1 - this._bucket.tokens) / this._bucket.ratePerMs);
-      return Math.max(winWait, bucketWait);
     },
 
     canResolveInstantly(seg, model = (State.settings?.model || DEFAULT_SETTINGS.model)) {
@@ -4756,6 +4450,12 @@
         const via = cachedEntry.src === 'nmt' ? 'cache-nmt' : 'cache';
         return { translation: cachedEntry.translation, via, src: cachedEntry.src || 'llm' };
       }
+      const cachedAzure = typeof TranslationCache.getEntry === 'function'
+        ? TranslationCache.getEntry(seg.sourceText, AZURE_NMT_CACHE_MODEL, seg.role)
+        : null;
+      if (cachedAzure) {
+        return { translation: cachedAzure.translation, via: 'cache-nmt', src: 'nmt' };
+      }
       const cached = TranslationCache.get(seg.sourceText, model, seg.role);
       if (cached) return { translation: cached, via: 'cache', src: 'llm' };
 
@@ -4781,6 +4481,7 @@
         return 0;
       }
 
+      const toRender = [];
       for (const seg of VisibilityScheduler.getTranslationQueue()) {
         if (seg.state !== 'discovered') continue;
         if (!seg.element || seg.element.isConnected === false) {
@@ -4797,7 +4498,7 @@
           seg.refinementProvider = hit.provider;
           if (hit.via === 'cache-context') seg.refinementRetry = null;
           seg.nmtDraft = false;
-          Renderer.render(seg);
+          toRender.push(seg);
           this.stats.cacheHits++;
           this.stats.segmentsTranslated++;
           instantResolved++;
@@ -4817,6 +4518,10 @@
         }
       }
 
+      if (toRender.length > 0) {
+        Renderer.renderBatch(toRender);
+      }
+
       if (instantResolved > 0) {
         Telemetry.logEvent('instant_resolved', { count: instantResolved });
         Telemetry.checkWave1VisibleComplete();
@@ -4829,103 +4534,41 @@
     },
 
     /**
-     * Universal Fast NMT Pass (0.25-0.45s):
-     * Translates visible/prefetch segments immediately via FastNMTClient.
-     * - Short UI controls/navigation labels are marked 'translated' and cached with `src: 'nmt'` (24h TTL).
-     * - Headings, table cells, and complex/long sentences are rendered immediately on screen as an NMT draft (`seg.nmtDraft = true`),
-     *   and remain in the LLM queue (`state = 'discovered'`) for background high-precision refinement.
-     * - If the LLM is paused (429/503) or has no key (`finalizeAll = true`), all NMT translations are finalized.
+     * Splits an oversized paragraph (>1800 chars) by Japanese sentence boundaries (`。`, `！`, `？`, `\n`)
+     * into chunks <= 1500 chars and translates them sequentially with context preserved.
      */
-    async runFastNmtPass(candidates, options = {}) {
-      if (typeof FastNMTClient === 'undefined' || !FastNMTClient.isAvailable()) return 0;
-      const finalizeAll = Boolean(options.finalizeAll);
-      const model = State.settings?.model || DEFAULT_SETTINGS.model;
-      const eligible = candidates.filter(seg =>
-        seg.state === 'discovered' &&
-        !seg.nmtDraft &&
-        seg.element && seg.element.isConnected !== false &&
-        !this.canResolveInstantly(seg, model)
-      );
-      if (eligible.length === 0) return 0;
-
-      const res = await FastNMTClient.translateBatch(eligible.slice(0, FastNMTClient.MAX_BATCH_ITEMS || 20));
-      if (!res.success || !res.items || res.items.length === 0) return 0;
-
-      const segMap = new Map(eligible.map(s => [s.id, s]));
-      let applied = 0;
-      for (const item of res.items) {
-        const seg = segMap.get(item.id);
-        if (!seg || seg.state === 'translated') continue;
-        if (!seg.element || seg.element.isConnected === false) continue;
-
-        seg.translation = item.translation;
-        const isFinal = finalizeAll || FastNMTClient.isSimpleForNmtFinal(seg);
-        if (isFinal) {
-          seg.state = 'translated';
-          seg.resolvedVia = 'nmt-fast';
-          seg.nmtDraft = false;
-          this.stats.segmentsTranslated++;
-          if (FastNMTClient.isSimpleForNmtFinal(seg)) {
-            TranslationCache.set(seg.sourceText, model, item.translation, seg.role, 'nmt');
-          }
-        } else {
-          seg.nmtDraft = true;
-          seg.resolvedVia = 'nmt-draft';
-        }
-        if (!this.stats.firstTranslationAt) this.stats.firstTranslationAt = Date.now();
-        Renderer.render(seg);
-        applied++;
-      }
-
-      if (applied > 0) {
-        Telemetry.checkWave1VisibleComplete();
-        if (typeof UI !== 'undefined' && UI.updateStats) {
-          UI.updateStats();
-        }
-      }
-      return applied;
-    },
-
-    /**
-     * Splits an oversized paragraph by Japanese sentence boundaries (`。`, `！`, `？`, `\n`)
-     * and translates it in 2 smaller chunks so a single long article/property description
-     * never fails with HTTP 429/400 `Request too large`.
-     */
-    async _translateOversizedSegmentBySentences(seg, settings) {
+    async _translateOversizedSegmentBySentences(seg, settings, options = {}) {
       const text = (seg?.sourceText || '').trim();
-      const parts = text.match(/[^。！？\n]+[。！？\n]?/g) || [text];
-      if (parts.length <= 1) return null;
-      const mid = Math.ceil(parts.length / 2);
-      const chunk1 = parts.slice(0, mid).join('').trim();
-      const chunk2 = parts.slice(mid).join('').trim();
-      if (!chunk1 || !chunk2) return null;
-
-      const r1 = await GeminiClient.translate([{ id: seg.id + '_a', sourceText: chunk1, role: seg.role }], settings, { wave: 'split-1' });
-      if (!r1.success || !r1.items?.[0]?.translation) return null;
-      const r2 = await GeminiClient.translate([{ id: seg.id + '_b', sourceText: chunk2, role: seg.role }], settings, { wave: 'split-2' });
-      if (!r2.success || !r2.items?.[0]?.translation) return null;
-      return `${r1.items[0].translation.trim()} ${r2.items[0].translation.trim()}`.trim();
-    },
-
-    /**
-     * Marks all currently visible discovered segments with a loading spinner (`data-jrt-queued="1"`)
-     * immediately so the user sees instant visual feedback from millisecond 1!
-     */
-    _markVisibleQueuedSpinners(queue) {
-      if (IS_NODE_TEST) return;
-      for (const seg of queue) {
-        if (seg.priority === 'visible' || VisibilityScheduler._visibleIds.has(seg.id)) {
-          if (seg.element && seg.state === 'discovered') {
-            const t = (seg.element.tagName || '').toUpperCase();
-            if (t !== 'OPTION' && t !== 'OPTGROUP' && t !== 'INPUT') {
-              seg.element.setAttribute(`data-${CSS_PREFIX}queued`, '1');
-            }
-          }
+      const sentences = text.match(/[^。！？\n]+[。！？\n]?/g) || [text];
+      if (sentences.length <= 1) return null;
+      const chunks = [];
+      let cur = '';
+      for (const s of sentences) {
+        if (cur && cur.length + s.length > 1500) {
+          chunks.push(cur.trim());
+          cur = s;
+        } else {
+          cur += s;
         }
       }
+      if (cur.trim()) chunks.push(cur.trim());
+      if (chunks.length < 2 || chunks.length > 4) return null;
+
+      const out = [];
+      let totalTokens = 0;
+      for (let idx = 0; idx < chunks.length; idx++) {
+        const r = await GeminiClient.translate(
+          [{ id: `${seg.id}_p${idx + 1}`, sourceText: chunks[idx], role: seg.role, contextHint: seg.contextHint, fieldContext: seg.fieldContext }],
+          settings,
+          { wave: `split-${idx + 1}`, singleRequest: true, contextual: Boolean(options.contextual), timeoutMs: options.timeoutMs || 22000 }
+        );
+        if (!r.success || !r.items?.[0]?.translation) return null;
+        if (r.usage?.totalTokens > 0) totalTokens += r.usage.totalTokens;
+        out.push(r.items[0].translation.trim());
+      }
+      return { translation: out.join(' ').trim(), totalTokens };
     },
 
-    _azureInFlight: 0,
     get _azureBusy() { return this._azureInFlight >= 2; },
     set _azureBusy(v) {
       if (!v) this._azureInFlight = 0;
@@ -4978,6 +4621,7 @@
         }
         this._azureFailures = 0;
         if (epoch !== this._navigationEpoch || !State.active) return;
+        const toRender = [];
         batches.forEach((group, i) => {
           for (const { segment: seg, source, element } of group) {
             if (!element?.isConnected || seg.element !== element || seg.sourceText !== source ||
@@ -4986,12 +4630,13 @@
             seg.translation = result.values[i];
             seg.state = 'translated';
             seg.resolvedVia = 'nmt-fast';
-            TranslationCache.set(seg.sourceText, State.settings.model, seg.translation, seg.role, 'nmt');
-            Renderer.render(seg);
+            TranslationCache.set(seg.sourceText, AZURE_NMT_CACHE_MODEL, seg.translation, seg.role, 'nmt');
+            toRender.push(seg);
             this.stats.segmentsTranslated++;
             Telemetry.recordApiTranslation(seg.priority === 'visible' ? 'wave1-visible' : undefined);
           }
         });
+        if (toRender.length > 0) Renderer.renderBatch(toRender);
         UI.updateStats();
       } catch (error) {
         this._azureFailures = (this._azureFailures || 0) + 1;
@@ -5055,7 +4700,7 @@
 
     async _reserveRefinement(estimatedTokens, now = Date.now(), provider = 'gemini') {
       const key = this._refinementUsageKey(provider);
-      const stored = await GM.getValue(key, {});
+      const stored = (await GM.getValue(key, {})) || {};
       const today = new Date(now).toISOString().slice(0, 10);
       const month = today.slice(0, 7);
       const monthly = stored.month === month ? stored : {};
@@ -5275,7 +4920,7 @@
         const canRefine = seg => {
           const draft = ['nmt-fast','cache-nmt','cache'].includes(seg.resolvedVia);
           return (seg.state === 'discovered' || (seg.state === 'translated' && draft)) &&
-            seg.element?.isConnected && !seg.autoRefined && seg.sourceText.length <= 1800 &&
+            seg.element?.isConnected && !seg.autoRefined && seg.sourceText.length <= 6000 &&
             !(seg.refinementRetry?.count >= 2 && seg.refinementRetry.source === seg.sourceText &&
               seg.refinementRetry.scope === this._refinementScope(seg)) &&
             !TranslationCache.isPrivateOrSensitive(seg.sourceText) &&
@@ -5286,13 +4931,18 @@
           VisibilityScheduler.classifyElementPriority(seg.element) === 'visible' &&
           (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function' ||
             !['hidden', 'collapse'].includes(window.getComputedStyle(seg.element).visibility));
-        const ranked = [...SegmentCollector.segments.values()].filter(isEligible)
-          .sort((a, b) => (this._refinementPriority(b) - this._refinementPriority(a)) ||
-            (VisibilityScheduler._getVisualSortRank(a) - VisibilityScheduler._getVisualSortRank(b)));
+        const eligibleSegs = [...SegmentCollector.segments.values()].filter(isEligible);
+        const prioMap = new Map();
+        const rankMap = new Map();
+        for (const seg of eligibleSegs) {
+          prioMap.set(seg.id, this._refinementPriority(seg));
+          rankMap.set(seg.id, VisibilityScheduler._getVisualSortRank(seg));
+        }
+        const ranked = eligibleSegs.sort((a, b) => (prioMap.get(b.id) - prioMap.get(a.id)) || (rankMap.get(a.id) - rankMap.get(b.id)));
         const seed = ranked[0];
-        if (!seed || !this._refinementPriority(seed)) return;
+        if (!seed || !prioMap.get(seed.id)) return;
         const block = this._refinementBlock(seed);
-        const ordered = ranked.filter(seg => this._refinementPriority(seg) || this._refinementBlock(seg) === block);
+        const ordered = ranked.filter(seg => prioMap.get(seg.id) || this._refinementBlock(seg) === block);
         const maxBatchItems = 16;
         let batch = [];
         const batchGroups = new Map();
@@ -5308,6 +4958,16 @@
           if (dedupSeen.has(dedupKey)) {
             const primaryId = dedupSeen.get(dedupKey);
             batchGroups.get(primaryId).push(seg);
+            continue;
+          }
+          if (seg.sourceText.length > 1800) {
+            if (batch.length === 0) {
+              batch.push(seg);
+              dedupSeen.set(dedupKey, seg.id);
+              batchGroups.set(seg.id, [seg]);
+              chars += seg.sourceText.length;
+              break;
+            }
             continue;
           }
           if (batch.length >= maxBatchItems) continue;
@@ -5382,11 +5042,12 @@
             return;
           }
           chars = batch.reduce((sum, seg) => sum + seg.sourceText.length, 0);
-          const providers = [
-            settings.apiKey && { name: 'gemini', label: 'Gemini', model },
-            settings.groqApiKey?.startsWith('gsk_') && { name: 'groq', label: 'GroqCloud',
-              model: settings.model.startsWith('groq:') ? settings.model : 'groq:qwen/qwen3.8-27b' },
-          ].filter(Boolean);
+          const geminiCand = settings.apiKey ? { name: 'gemini', label: 'Gemini', model } : null;
+          const groqCand = settings.groqApiKey?.startsWith('gsk_')
+            ? { name: 'groq', label: 'GroqCloud', model: settings.model.startsWith('groq:') ? settings.model : 'groq:qwen/qwen3.8-27b' }
+            : null;
+          const preferGroq = settings.model.startsWith('groq:') && Boolean(groqCand);
+          const providers = (preferGroq ? [groqCand, geminiCand] : [geminiCand, groqCand]).filter(Boolean);
           const groups = new Map();
           const inputs = batch.map(seg => {
             const root = this._refinementBlock(seg);
@@ -5434,11 +5095,24 @@
             this._setRefinementStatus(candidate.label + ' переводит видимые блоки', 'context_requested',
               { count: activeInputs.length, provider: candidate.name });
             this.stats.requestsSent++;
+            this._recordRecentRequest();
             const refineFallback = candidate.name === 'gemini'
               ? (settings.fallbackModel || DEFAULT_SETTINGS.fallbackModel || candidate.model)
               : candidate.model;
-            res = await GeminiClient.translate(activeInputs, {...settings, model: candidate.model, fallbackModel: refineFallback},
-              {wave: 'visible-context', singleRequest: true, contextual: true, timeoutMs: 22000});
+            const isOversizedSingle = activeInputs.length === 1 && activeInputs[0].sourceText.length > 1800;
+            if (isOversizedSingle) {
+              const splitRes = await this._translateOversizedSegmentBySentences(
+                activeInputs[0],
+                { ...settings, model: candidate.model, fallbackModel: refineFallback },
+                { contextual: true, timeoutMs: 22000 }
+              );
+              res = splitRes
+                ? { success: true, items: [{ id: activeInputs[0].id, translation: splitRes.translation }], usage: { totalTokens: splitRes.totalTokens } }
+                : { success: false, error: 'Не удалось перевести длинный абзац по частям', statusCode: 0 };
+            } else {
+              res = await GeminiClient.translate(activeInputs, {...settings, model: candidate.model, fallbackModel: refineFallback},
+                {wave: 'visible-context', singleRequest: true, contextual: true, timeoutMs: 22000});
+            }
             if (res.usage?.totalTokens > 0) {
               usage.dayTokens += res.usage.totalTokens - estimate;
               usage.monthTokens += res.usage.totalTokens - estimate;
@@ -5473,6 +5147,7 @@
           if (!provider || !current()) return;
           let applied = 0;
           const returned = new Set();
+          const refinedToRender = [];
           for (const item of res.items || []) {
             if (returned.has(item.id)) continue;
             returned.add(item.id);
@@ -5499,10 +5174,11 @@
               } else if (savedToCache) {
                 Telemetry._dedupSavedCount++;
               }
-              Renderer.render(seg);
+              refinedToRender.push(seg);
               applied++;
             }
           }
+          if (refinedToRender.length > 0) Renderer.renderBatch(refinedToRender);
           for (const primarySeg of batch) {
             for (const seg of (batchGroups.get(primarySeg.id) || [primarySeg])) {
               if (!stillCurrent(seg)) continue;
@@ -5539,469 +5215,6 @@
       this._updateStatus('ready', deferred ? 'Видимая часть переведена; остальное — при прокрутке' : failed ? 'Есть непереведённые фрагменты' : 'Готово');
     },
 
-    _getNextDelay() {
-      if (this._dailyQuotaExhausted) return -1;
-      if (this._paused) {
-        const now = Date.now();
-        if (now < this._pauseUntil) return this._pauseUntil - now;
-        this._paused = false;
-      }
-      if (this._inProcessNext || this._concurrentCount >= (this._maxConcurrent || 1)) return -1;
-
-      const model = State.settings?.model || DEFAULT_SETTINGS.model;
-      const queue = VisibilityScheduler.getTranslationQueue().filter(s => !this.canResolveInstantly(s, model));
-      if (queue.length === 0) return -1;
-
-      const hasVisibleInQueue = queue.some(s => s.priority === 'visible' || VisibilityScheduler._visibleIds.has(s.id));
-      const waitMs = this._timeUntilToken(Date.now(), hasVisibleInQueue);
-      return Math.max(waitMs, 5);
-    },
-
-    async _processNext() {
-      if (!State.active) return;
-      // Single-flight re-entrancy guard: covers the entire async pipeline (storage sync, NMT pass, and LLM dispatch)
-      if (this._inProcessNext || this._concurrentCount >= (this._maxConcurrent || 1) || this._checkingSharedCooldown) return;
-      this._inProcessNext = true;
-
-      try {
-        if (this._dailyQuotaExhausted) {
-          if (!IS_NODE_TEST && State.settings?.useFastNmt !== false) {
-            await this.runFastNmtPass(VisibilityScheduler.getTranslationQueue(), { finalizeAll: true });
-          }
-          return;
-        }
-        if (this._paused) {
-          if (Date.now() < this._pauseUntil) {
-            if (!IS_NODE_TEST && State.settings?.useFastNmt !== false) {
-              await this.runFastNmtPass(VisibilityScheduler.getTranslationQueue(), { finalizeAll: false });
-            }
-            return;
-          }
-          this._paused = false;
-        }
-        const activeKey = Settings.getActiveApiKey(State.settings);
-        if (!activeKey) {
-          if (!IS_NODE_TEST && State.settings?.useFastNmt !== false) {
-            await this.runFastNmtPass(VisibilityScheduler.getTranslationQueue(), { finalizeAll: true });
-          }
-          this._updateStatus('no-key', 'Требуется API-ключ');
-          return;
-        }
-
-        const checkedModel = State.settings?.model;
-        this._checkingSharedCooldown = true;
-        let sharedUntil;
-        let crossTabLease = { acquired: true, waitMs: 0 };
-        try {
-          if (!IS_NODE_TEST) {
-            await TranslationCache.mergeFromStorage();
-            crossTabLease = await this._acquireCrossTabLease();
-          }
-          sharedUntil = await this._getSharedCooldown(checkedModel);
-        } finally {
-          this._checkingSharedCooldown = false;
-        }
-
-        if (!State.active || checkedModel !== State.settings?.model) {
-          return;
-        }
-        if (!crossTabLease.acquired && crossTabLease.waitMs > 0) {
-          this._paused = true;
-          this._pauseUntil = Date.now() + crossTabLease.waitMs;
-          return;
-        }
-        if (sharedUntil > Date.now()) {
-          this._paused = true;
-          this._pauseUntil = sharedUntil;
-          this._updateStatus('paused', `Пауза API для этой модели (${Math.ceil((sharedUntil - Date.now()) / 1000)} с)`);
-          if (!IS_NODE_TEST && State.settings?.useFastNmt !== false) {
-            await this.runFastNmtPass(VisibilityScheduler.getTranslationQueue(), { finalizeAll: false });
-          }
-          return;
-        }
-
-        this.resolveInstantSegments();
-
-        // In real browser runtime, run FastNMT first-pass on visible segments so short UI labels finalize in ~0.3s and long paragraphs get an instant NMT draft
-        if (!IS_NODE_TEST && State.settings?.useFastNmt !== false) {
-          const visCandidates = VisibilityScheduler.getTranslationQueue().filter(
-            s => (s.priority === 'visible' || VisibilityScheduler._visibleIds.has(s.id)) && !s.nmtDraft
-          );
-          if (visCandidates.length > 0 && FastNMTClient.isAvailable()) {
-            await this.runFastNmtPass(visCandidates, { finalizeAll: false });
-            this.resolveInstantSegments();
-          }
-        }
-
-        const queue = VisibilityScheduler.getTranslationQueue();
-        if (queue.length === 0) {
-          this._updateIdleStatus();
-          return;
-        }
-
-        const modelForCheck = State.settings?.model || DEFAULT_SETTINGS.model;
-        const needsApi = [];
-        for (const seg of queue) {
-          if (!seg.element || seg.element.isConnected === false) {
-            seg.state = 'stale';
-            continue;
-          }
-          // CRITICAL: Never waste LLM API tokens on segments that Glossary or TranslationCache can resolve locally!
-          if (this.canResolveInstantly(seg, modelForCheck)) {
-            continue;
-          }
-          if (!this._enqueuedAtMap.has(seg.id)) {
-            this._enqueuedAtMap.set(seg.id, Date.now());
-          }
-          needsApi.push(seg);
-        }
-
-        if (needsApi.length === 0) {
-          this.resolveInstantSegments({ forceAll: true });
-          this._updateIdleStatus();
-          return;
-        }
-
-        const hasVisibleInQueue = needsApi.some(s => s.priority === 'visible' || VisibilityScheduler._visibleIds.has(s.id));
-
-        if (!this._tryConsume(Date.now(), hasVisibleInQueue)) {
-          return;
-        }
-
-        const settings = { ...(State.settings || DEFAULT_SETTINGS) };
-        const waveName = hasVisibleInQueue ? 'wave1-visible' : 'wave2-fullpage';
-
-        const isFirstVisibleWave = !IS_NODE_TEST && hasVisibleInQueue && !this._wave0SentForPage;
-        let batchMaxItems = isFirstVisibleWave
-          ? (settings.wave0MaxItems || 18)
-          : (hasVisibleInQueue
-              ? (settings.batchMaxItems || DEFAULT_SETTINGS.batchMaxItems)
-              : (settings.fullPageBatchMaxItems || settings.batchMaxItems || DEFAULT_SETTINGS.fullPageBatchMaxItems));
-        batchMaxItems = Math.min(batchMaxItems, this._batchItemCaps[settings.model] || Infinity);
-        let batchMaxChars = isFirstVisibleWave
-          ? (settings.wave0MaxChars || 850)
-          : (hasVisibleInQueue
-              ? (settings.batchMaxChars || DEFAULT_SETTINGS.batchMaxChars)
-              : (settings.fullPageBatchMaxChars || settings.batchMaxChars || DEFAULT_SETTINGS.fullPageBatchMaxChars));
-
-        // Stage 3: Adapt batch size to Qwen's 1000 OTPM sliding-window budget and Groq's remainingTokens header
-        const adapted = this.adaptBatchLimitsToBudget(settings.model, batchMaxItems, batchMaxChars);
-        if (adapted.waitMs > 0) {
-          this._paused = true;
-          this._pauseUntil = Date.now() + adapted.waitMs;
-          this._updateStatus('translating', `Синхронизация буфера токенов (${Math.ceil(adapted.waitMs / 1000)} с)...`);
-          return;
-        }
-        batchMaxItems = adapted.maxItems;
-        batchMaxChars = adapted.maxChars;
-
-        if (hasVisibleInQueue) {
-          this._wave0SentForPage = true;
-        }
-
-        let poolToBatch;
-        if (hasVisibleInQueue) {
-          const visibleOnly = needsApi.filter(s => s.priority === 'visible' || VisibilityScheduler._visibleIds.has(s.id));
-          if (visibleOnly.length < 8) {
-            const prefetchOnly = needsApi.filter(s => s.priority === 'prefetch');
-            poolToBatch = [...visibleOnly, ...prefetchOnly.slice(0, 16 - visibleOnly.length)];
-          } else {
-            poolToBatch = visibleOnly;
-          }
-        } else {
-          poolToBatch = needsApi;
-        }
-
-        const uniqueBatch = [];
-        /** @type {Map<string, Array<Object>>} primarySegId -> all segments with same (sourceText, role) */
-        const duplicateGroups = new Map();
-        /** @type {Map<string, string>} key(sourceText|role) -> primarySegId */
-        const seenKeys = new Map();
-        let totalChars = 0;
-
-        for (const seg of poolToBatch) {
-          const dedupKey = `${seg.sourceText}|${seg.role}`;
-          if (seenKeys.has(dedupKey)) {
-            const primaryId = seenKeys.get(dedupKey);
-            duplicateGroups.get(primaryId).push(seg);
-            seg.state = 'in-flight';
-            seg.lastAttempt = Date.now();
-            Renderer.updateState(seg);
-            Telemetry._dedupSavedCount++;
-            continue;
-          }
-
-          if (uniqueBatch.length >= batchMaxItems) break;
-          if (totalChars + seg.sourceText.length > batchMaxChars && uniqueBatch.length > 0) break;
-
-          seg.state = 'in-flight';
-          seg.lastAttempt = Date.now();
-          Renderer.updateState(seg);
-          uniqueBatch.push(seg);
-          seenKeys.set(dedupKey, seg.id);
-          duplicateGroups.set(seg.id, [seg]);
-          totalChars += seg.sourceText.length;
-        }
-
-        for (const seg of needsApi) {
-          if (seg.state === 'in-flight') continue;
-          const dedupKey = `${seg.sourceText}|${seg.role}`;
-          if (seenKeys.has(dedupKey)) {
-            const primaryId = seenKeys.get(dedupKey);
-            duplicateGroups.get(primaryId).push(seg);
-            seg.state = 'in-flight';
-            seg.lastAttempt = Date.now();
-            Renderer.updateState(seg);
-            Telemetry._dedupSavedCount++;
-          }
-        }
-
-        if (uniqueBatch.length === 0) return;
-
-        const firstEnqueuedAt = this._enqueuedAtMap.get(uniqueBatch[0].id) || Date.now();
-        const queueWaitMs = Math.max(0, Date.now() - firstEnqueuedAt);
-
-        const epochAtStart = this._navigationEpoch;
-        this._concurrentCount++;
-        await this._recordRequestTimestamp();
-        this.stats.requestsSent++;
-
-        // Pre-flight output token reservation so concurrent/subsequent budget checks see the estimated usage immediately
-        const estimatedOutTokens = Math.ceil(uniqueBatch.length * 16 + totalChars * 1.15);
-        const reservationId = this.reserveOutputTokens(estimatedOutTokens, settings.model);
-
-        const waveLabel = waveName === 'wave1-visible' ? 'Экран' : 'Предзагрузка';
-        this._updateStatus('translating', `${waveLabel}: перевод (${uniqueBatch.length} фр.)...`);
-        Telemetry.logEvent('batch_dispatched', { wave: waveName, uniqueItems: uniqueBatch.length, totalChars, queueWaitMs });
-
-        const startTime = Date.now();
-
-        try {
-          const result = await GeminiClient.translate(uniqueBatch, settings, {
-            wave: waveName,
-            queueWaitMs,
-            excludeReservationId: reservationId,
-          });
-          const elapsed = Date.now() - startTime;
-          this.stats.totalLatencyMs += elapsed;
-          this.stats.latencies.push(elapsed);
-
-          if (epochAtStart !== this._navigationEpoch) {
-            this.finalizeReservedTokens(reservationId, 0, settings.model);
-            return;
-          }
-
-          if (result.success) {
-            this._retryCount = 0;
-            const actualOutTokens = result.usage?.outputTokens || estimatedOutTokens;
-            this.finalizeReservedTokens(reservationId, actualOutTokens, settings.model);
-            if (result.usage) {
-              this.stats.totalTokens += result.usage.totalTokens || 0;
-            }
-
-            for (const item of result.items) {
-              const group = duplicateGroups.get(item.id) || [];
-              for (const seg of group) {
-                if (!seg.element || seg.element.isConnected === false) {
-                  seg.state = 'stale';
-                  continue;
-                }
-                const currentText = SegmentCollector.extractText(seg.element);
-                if (currentText === seg.sourceText) {
-                  seg.translation = item.translation;
-                  seg.state = 'translated';
-                  seg.resolvedVia = waveName;
-                  seg.nmtDraft = false;
-                  seg.numericWarn = Boolean(item.numericWarn);
-                  this.stats.segmentsTranslated++;
-                  if (!this.stats.firstTranslationAt) this.stats.firstTranslationAt = Date.now();
-                  Telemetry.recordApiTranslation(waveName);
-                  TranslationCache.set(seg.sourceText, settings.model, item.translation, seg.role, 'llm', seg.element);
-                  Renderer.render(seg);
-                } else {
-                  seg.state = 'stale';
-                  seg.sourceText = currentText;
-                  if (LanguageDetector.isJapaneseText(currentText, true)) {
-                    seg.state = 'discovered';
-                  }
-                }
-              }
-            }
-
-            // Proactive Header-Driven Pacing for Groq: store remainingTokens and pause if < 450
-            if (result.rateLimitHeaders) {
-              this._lastRateHeaders = { ...result.rateLimitHeaders, updatedAt: Date.now(), model: settings.model };
-              if (result.rateLimitHeaders.remainingTokens !== null && result.rateLimitHeaders.remainingTokens < 450) {
-                const waitMs = Math.min(25000, Math.max(1200, Math.ceil((result.rateLimitHeaders.resetTokensSec || 3) * 1000)));
-                this._paused = true;
-                this._pauseUntil = Date.now() + waitMs;
-              }
-            }
-
-            if (result.missingIds) {
-              for (const missingId of result.missingIds) {
-                const group = duplicateGroups.get(missingId) || [];
-                for (const seg of group) {
-                  if (seg.state === 'in-flight') {
-                    seg.retries++;
-                    seg.state = seg.retries >= this._maxRetries ? 'failed' : 'discovered';
-                    if (seg.state === 'failed') {
-                      seg.error = 'Модель не вернула валидный перевод фрагмента';
-                      this.stats.errors++;
-                    }
-                    Renderer.updateState(seg);
-                  }
-                }
-              }
-            }
-            Telemetry.checkWave1VisibleComplete();
-          } else {
-            this.finalizeReservedTokens(reservationId, 0, settings.model);
-            const allInFlight = [];
-            for (const group of duplicateGroups.values()) {
-              allInFlight.push(...group);
-            }
-            if (result.requestTooLarge && uniqueBatch.length > 1) {
-              this._batchItemCaps[settings.model] = Math.max(1, Math.floor(uniqueBatch.length / 2));
-              for (const seg of allInFlight) { if (seg.state === 'in-flight') { seg.state = 'discovered'; Renderer.updateState(seg); } }
-              this._updateStatus('translating', 'Пакет слишком велик — уменьшаем и повторяем');
-            } else if (result.requestTooLarge && uniqueBatch.length === 1) {
-              const splitTrans = await this._translateOversizedSegmentBySentences(uniqueBatch[0], settings);
-              if (splitTrans) {
-                for (const seg of allInFlight) {
-                  seg.translation = splitTrans;
-                  seg.state = 'translated';
-                  seg.resolvedVia = 'sentence-split';
-                  seg.nmtDraft = false;
-                  this.stats.segmentsTranslated++;
-                  TranslationCache.set(seg.sourceText, settings.model, splitTrans, seg.role, 'llm', seg.element);
-                  Renderer.render(seg);
-                }
-                Telemetry.checkWave1VisibleComplete();
-              } else {
-                this._handleError({ statusCode: 400, error: 'Фрагмент слишком велик для лимита модели — выберите другую модель' }, allInFlight);
-              }
-            } else {
-              this._handleError(result, allInFlight);
-              if ((result.statusCode === 429 || result.statusCode >= 500) && !IS_NODE_TEST && State.settings?.useFastNmt !== false) {
-                await this.runFastNmtPass(allInFlight, { finalizeAll: Boolean(result.dailyQuotaExhausted) });
-              }
-            }
-            if (result.statusCode === 429 && !result.requestTooLarge && this._pauseUntil > Date.now()) {
-              await this._saveSharedCooldown(settings.model, this._pauseUntil);
-            }
-          }
-        } catch (err) {
-          this.finalizeReservedTokens(reservationId, 0, settings.model);
-          for (const group of duplicateGroups.values()) {
-            for (const seg of group) {
-              if (seg.state === 'in-flight') {
-                seg.retries++;
-                seg.state = seg.retries >= this._maxRetries ? 'failed' : 'discovered';
-              }
-            }
-          }
-          this.stats.errors++;
-        } finally {
-          this._concurrentCount = Math.max(0, this._concurrentCount - 1);
-          if (!IS_NODE_TEST) {
-            await this._releaseCrossTabLease();
-          }
-          this.resolveInstantSegments();
-          if (typeof UI !== 'undefined' && UI.updateStats) {
-            UI.updateStats();
-          }
-        }
-      } finally {
-        this._inProcessNext = false;
-      }
-
-      if (State.active) {
-        this.process();
-      }
-    },
-
-    _handleError(result, batch) {
-      const code = result.statusCode;
-      Telemetry.logEvent('batch_error', { statusCode: code, error: result.error, retryAfter: result.retryAfter });
-
-      if (code === 429) {
-        if (result.dailyQuotaExhausted) {
-          this._dailyQuotaExhausted = true;
-          this._paused = true;
-          this._updateStatus('paused', 'Исчерпана суточная квота API — смените ключ или модель');
-          for (const seg of batch) {
-            if (seg.state === 'in-flight') { seg.state = 'discovered'; Renderer.updateState(seg); }
-          }
-          return;
-        }
-
-        const retryAfter = result.retryAfter || 0;
-        const backoff = retryAfter > 0
-          ? retryAfter * 1000
-          : Math.min(35000, (Math.pow(2, this._retryCount) * 2500) + Math.floor(Math.random() * 800));
-        this._retryCount++;
-        this._paused = true;
-        this._pauseUntil = Date.now() + backoff;
-        this._updateStatus('paused', `Лимит ${result.limitType === 'TPM' ? 'токенов' : result.limitType === 'RPM' ? 'запросов' : 'API'}; повтор через ${Math.ceil(backoff / 1000)} с`);
-
-        if (this._retryCount >= 6) {
-          this._dailyQuotaExhausted = true;
-          this._updateStatus('paused', 'Лимит запросов — нажмите «Повторить ошибки» через минуту');
-        }
-
-        for (const seg of batch) {
-          if (seg.state === 'in-flight') {
-            seg.state = 'discovered';
-            Renderer.updateState(seg);
-          }
-        }
-      } else if (code === 400 || code === 401 || code === 403 || code === 404) {
-        this._paused = (code === 401 || code === 403 || code === 404);
-        this._updateStatus('error', result.error);
-        for (const seg of batch) {
-          if (seg.state === 'in-flight') {
-            seg.state = 'failed';
-            seg.error = result.error;
-            this.stats.errors++;
-            Renderer.updateState(seg);
-          }
-        }
-      } else if (code >= 500 || code === 0) {
-        this._retryCount++;
-        const backoff = Math.min(60000, 5000 * Math.pow(2, Math.min(this._retryCount - 1, 4))) + Math.floor(Math.random() * 1000);
-        this._paused = true;
-        this._pauseUntil = Date.now() + backoff;
-        this._updateStatus(code === 0 ? 'error' : 'translating', `Сервис недоступен; повтор через ${Math.ceil(backoff / 1000)} с`);
-
-        for (const seg of batch) {
-          if (seg.state === 'in-flight') {
-            seg.retries++;
-            seg.state = seg.retries >= this._maxRetries ? 'failed' : 'discovered';
-            if (seg.state === 'failed') {
-              seg.error = result.error;
-              this.stats.errors++;
-              Renderer.updateState(seg);
-            } else {
-              Renderer.updateState(seg);
-            }
-          }
-        }
-      } else {
-        for (const seg of batch) {
-          if (seg.state === 'in-flight') {
-            seg.retries++;
-            seg.state = seg.retries >= this._maxRetries ? 'failed' : 'discovered';
-            if (seg.state === 'failed') {
-              seg.error = result.error;
-              this.stats.errors++;
-            }
-            Renderer.updateState(seg);
-          }
-        }
-      }
-    },
-
     _updateStatus(status, message) {
       State.status = status;
       State.statusMessage = message;
@@ -6019,22 +5232,22 @@
           Renderer.updateState(seg);
         }
       }
-      this._retryCount = 0;
-      this._dailyQuotaExhausted = false;
       this._paused = false;
+      this._azureBlocked = false;
+      this._azureResume = 0;
       this.process();
     },
 
     resume() {
-      this._dailyQuotaExhausted = false;
       this._paused = false;
-      this._retryCount = 0;
+      this._azureBlocked = false;
+      this._azureResume = 0;
       this.process();
     },
 
     /**
-     * Retranslates a single segment via the LLM API on demand (e.g. Alt+Click on an element
-     * or programmatic trigger) without resetting the rest of the page.
+     * Retranslates a single segment via the LLM API on demand (Alt+Click or UI button)
+     * with full surrounding section/table/field context preserved.
      */
     async retranslateSegment(segIdOrEl) {
       let seg = null;
@@ -6051,17 +5264,36 @@
       if (!seg || !seg.sourceText) return false;
       const settings = State.settings || DEFAULT_SETTINGS;
       const model = settings.model || DEFAULT_SETTINGS.model;
+      const root = seg.element ? this._refinementBlock(seg) : null;
+      const ctx = root ? this._refinementContext(seg, root) : {};
+      const { heading, ...fieldContext } = ctx;
+      const scope = seg.element ? this._refinementScope(seg) : '';
+      const input = {
+        id: seg.id,
+        role: seg.role,
+        sourceText: seg.sourceText,
+        contextGroup: 1,
+        contextHint: heading,
+        fieldContext,
+      };
       seg.state = 'in-flight';
       seg.nmtDraft = false;
       Renderer.updateState(seg);
-      const res = await GeminiClient.translate([seg], settings, { wave: 'retranslate-single' });
+      this.stats.requestsSent++;
+      this._recordRecentRequest();
+      const res = await GeminiClient.translate([input], settings, { wave: 'retranslate-single', contextual: true, timeoutMs: 22000 });
       if (res.success && res.items?.[0]?.translation && this._canRememberRefinement(seg.sourceText, res.items[0])) {
+        const providerName = GeminiClient.isGroqModel(model, settings.apiKey) ? 'groq' : 'gemini';
         seg.translation = res.items[0].translation;
         seg.state = 'translated';
-        seg.resolvedVia = 'retranslate';
+        seg.resolvedVia = scope ? 'gemini-auto' : 'retranslate';
+        seg.refinementProvider = providerName;
+        seg.refinementScope = scope || undefined;
+        seg.autoRefined = true;
         seg.nmtDraft = false;
         seg.numericWarn = Boolean(res.items[0].numericWarn);
-        TranslationCache.set(seg.sourceText, model, seg.translation, seg.role, 'llm', seg.element);
+        const cacheModel = scope && !model.startsWith('gemini-') ? DEFAULT_SETTINGS.model : model;
+        TranslationCache.set(seg.sourceText, cacheModel, seg.translation, seg.role, 'llm', seg.element, scope, providerName);
         Renderer.render(seg);
         return true;
       }
@@ -6075,14 +5307,11 @@
       this._refineStatus = '';
       clearTimeout(this._refineTimer);
       this._refineTimer = null;
-      this._wave0SentForPage = false;
-      clearTimeout(this._processTimer);
-      this._processTimer = null;
     },
 
     stop() {
-      clearTimeout(this._processTimer);
-      this._processTimer = null;
+      clearTimeout(this._refineTimer);
+      this._refineTimer = null;
       this._paused = true;
     },
   };
@@ -6096,6 +5325,21 @@
     _delegatedEventsBound: false,
     /** @type {WeakMap<Element, Array<{node: Node, orig: string}>>} */
     _origTextNodes: new WeakMap(),
+    /** @type {WeakMap<Element, Element>} */
+    _fitControls: new WeakMap(),
+
+    _getFitControl(el) {
+      if (!el) return null;
+      const sel = 'button,a,label,[role="button"],[role="tab"],[role="menuitem"]';
+      if (el.matches?.(sel)) return el;
+      const host = el.closest?.(sel);
+      if (!host || host === el) return null;
+      if (host.tagName === 'A') {
+        const rect = host.getBoundingClientRect?.();
+        if (host.querySelector?.('img,picture,figure') || (rect?.height > 90)) return null;
+      }
+      return host;
+    },
 
     installStyles() {
       const css = `
@@ -6155,12 +5399,17 @@
           word-break: normal !important;
           line-height: 1.15 !important;
         }
-        :is(button, a, label, [role="button"], [role="tab"], [role="menuitem"])[data-jrt-fit~="wrap"] {
+        :is(button, a, label, [role="button"], [role="tab"], [role="menuitem"])[data-jrt-fit~="wrap"],
+        [data-jrt-fit-host="1"] {
           max-width: var(--jrt-fit-max-w, 100%) !important;
           min-width: 0 !important;
           height: auto !important;
           flex-shrink: 1 !important;
           box-sizing: border-box !important;
+        }
+        [data-jrt-fit-host="1"] {
+          white-space: normal !important;
+          overflow: hidden !important;
         }
         [data-jrt-fit~="shrink-1"],
         [data-jrt-fit~="shrink-1"] [data-jrt-replacement] {
@@ -6424,6 +5673,12 @@
       el.removeAttribute('data-jrt-flow-small');
       el.removeAttribute('data-jrt-fit');
       el.style?.removeProperty?.('--jrt-fit-max-w');
+      const fitCtrl = this._fitControls.get(el);
+      if (fitCtrl && fitCtrl !== el) {
+        fitCtrl.removeAttribute?.('data-jrt-fit-host');
+        fitCtrl.style?.removeProperty?.('--jrt-fit-max-w');
+      }
+      this._fitControls.delete(el);
       el.removeAttribute(`data-${CSS_PREFIX}justify-reset`);
       el.removeAttribute(`data-${CSS_PREFIX}replacement`);
       const saved = this._origTextNodes.get(el);
@@ -6494,7 +5749,7 @@
           directMainNode.node.parentElement === el &&
           !el.closest?.('a,button,label,summary,[role="button"],[role="link"],header,nav,form,aside') &&
           !el.querySelector?.('a,button,input,select,textarea,[role="button"],[role="link"]');
-        if (isProse && directMainNode.node.parentElement && el.ownerDocument?.createElement) {
+        if (isProse && directMainNode.node.parentElement && typeof directMainNode.node.before === 'function' && el.ownerDocument?.createElement) {
           let copy = directMainNode.proseCopy;
           if (!copy?.isConnected) {
             copy = el.ownerDocument.createElement('span');
@@ -6718,7 +5973,7 @@
     },
 
     _limitLongHeading(el, copy, fullText) {
-      if (!el.matches?.('h1,h2,h3,h4,h5,h6,[role="heading"]') || fullText.length < 140) return;
+      if (!copy?.style?.setProperty || !el.matches?.('h1,h2,h3,h4,h5,h6,[role="heading"]') || fullText.length < 140) return;
       copy.style.setProperty('display', '-webkit-box', 'important');
       copy.style.setProperty('-webkit-box-orient', 'vertical', 'important');
       copy.style.setProperty('-webkit-line-clamp', '3', 'important');
@@ -6732,6 +5987,7 @@
     },
 
     _styleRussianProse(el, origAlign = '') {
+      if (!el?.style?.setProperty) return;
       const styles = {
         display: 'block',
         'text-justify': 'none', 'letter-spacing': 'normal', 'word-spacing': 'normal',
@@ -6789,10 +6045,186 @@
       return text.replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥');
     },
 
-    _setFit(el, fit) {
+    _setFit(el, fit, fitControl = null) {
       if (!el) return;
       if (fit) el.setAttribute('data-jrt-fit', fit);
       else el.removeAttribute('data-jrt-fit');
+      if (fitControl && fitControl !== el) {
+        if (fit) fitControl.setAttribute('data-jrt-fit-host', '1');
+        else fitControl.removeAttribute('data-jrt-fit-host');
+      }
+    },
+
+    renderBatch(segments) {
+      if (!Array.isArray(segments) || segments.length === 0) return;
+      if (segments.length === 1 || IS_NODE_TEST) {
+        for (const seg of segments) this.render(seg);
+        return;
+      }
+      const displayMode = State.settings?.displayMode || 'bilingual';
+      const regular = [];
+      for (const segment of segments) {
+        if (!segment?.element || segment.element.isConnected === false || !segment.translation) continue;
+        const el = segment.element;
+        if (el.closest?.(SegmentCollector.LIVE_SELECTOR) || el.querySelector?.(SegmentCollector.LIVE_SELECTOR)) continue;
+        const tag = (el.tagName || '').toUpperCase();
+        if (tag === 'OPTION' || tag === 'OPTGROUP' || tag === 'INPUT' || displayMode === 'original') {
+          this.render(segment);
+          continue;
+        }
+        // Prep metadata & restore original DOM before batched layout read phase
+        if (segment.sourceText.length >= 60) el.setAttribute('data-jrt-prose', '1');
+        el.removeAttribute(`data-${CSS_PREFIX}queued`);
+        if (segment.nmtDraft) el.setAttribute(`data-${CSS_PREFIX}draft`, '1');
+        else el.removeAttribute(`data-${CSS_PREFIX}draft`);
+        const srcAttr = this._resolveProvenanceSrc(segment);
+        el.setAttribute(`data-${CSS_PREFIX}src`, srcAttr);
+        const provider = segment.resolvedVia === 'cache-context' ? 'cache-' + (segment.refinementProvider || 'gemini')
+          : segment.resolvedVia === 'gemini-auto' ? (segment.refinementProvider || 'gemini')
+          : segment.resolvedVia === 'cache-nmt' ? 'cache-azure'
+          : srcAttr === 'nmt' ? 'azure' : srcAttr;
+        el.setAttribute(`data-${CSS_PREFIX}provider`, provider);
+        if (segment.numericWarn) el.setAttribute(`data-${CSS_PREFIX}warn`, '1');
+        else el.removeAttribute(`data-${CSS_PREFIX}warn`);
+        const existingNodes = el.querySelectorAll ? el.querySelectorAll(`[data-${CSS_PREFIX}for="${segment.id}"]`) : [];
+        for (const n of existingNodes) n.remove();
+        this._restoreOriginalTextNodes(el);
+        el.removeAttribute(`data-${CSS_PREFIX}mode`);
+        el.setAttribute(`data-${CSS_PREFIX}state`, 'translated');
+        regular.push(segment);
+      }
+      if (regular.length === 0) return;
+
+      // Phase 1 (Read): measure all original constraints in a single layout pass
+      const prepared = regular.map(segment => {
+        const el = segment.element;
+        const mode = this._chooseMode(el, segment);
+        segment.renderMode = mode;
+        const navigation = LayoutSafety.isNavigationText(el);
+        const canWrap = LayoutSafety.isFlowField(el) || LayoutSafety.isFlowProse(el);
+        const boxes = LayoutSafety.measureConstraints(el, canWrap, navigation);
+        const elWidth = canWrap ? (el.getBoundingClientRect?.().width || 200) : 200;
+        return { segment, el, mode, navigation, canWrap, boxes, elWidth };
+      });
+
+      // Phase 2 (Write): render all translated text without forcing intermediate reflows
+      const toVerify = [];
+      for (const item of prepared) {
+        const { segment, el, mode, canWrap, elWidth } = item;
+        if (canWrap) {
+          el.setAttribute('data-jrt-flow-field', '1');
+          if (elWidth < 120 && segment.translation.length > 16) {
+            el.setAttribute('data-jrt-flow-small', '1');
+          }
+        }
+        segment.fitStrategy = 'none';
+        if (el.matches?.('a[href^="tel:"]') && el.children?.length) {
+          LayoutSafety.showFallback(el, segment.translation);
+          segment.renderMode = 'layout-fallback';
+          segment.fitStrategy = 'fallback';
+          continue;
+        }
+        this._renderTranslatedContent(el, segment, displayMode, mode);
+        if (item.boxes.some(box => box.hasEllipsis) && !el.getAttribute('title')) {
+          el.setAttribute('title', segment.translation);
+        }
+        toVerify.push(item);
+      }
+
+      // Phase 3 (Read + selective fit cascade): verify constraints and adapt only overflowing elements
+      for (const item of toVerify) {
+        this._verifyAndFit(item.segment, item.el, displayMode, item.mode, item.navigation, item.canWrap, item.boxes);
+      }
+    },
+
+    _verifyAndFit(segment, el, displayMode, mode, navigation, canWrap, boxes) {
+      if (canWrap && segment.role === 'heading') {
+        const copy = el.querySelector?.('[data-jrt-prose-copy]');
+        const before = boxes.find(box => box.node === el);
+        if (copy && before && parseFloat(window.getComputedStyle(copy).fontSize) >= 32 &&
+            el.getBoundingClientRect().height > before.height + before.lineHeight * 0.5) {
+          copy.style.setProperty('font-size', '0.85em', 'important');
+          copy.style.setProperty('text-wrap', 'balance', 'important');
+        }
+      }
+
+      let constraint = LayoutSafety.exceedsConstraints(boxes);
+      if (constraint) {
+        const fitControl = this._getFitControl(el);
+        if (fitControl && fitControl !== el) this._fitControls.set(el, fitControl);
+        const maxWVal = boxes.meta?.maxSlotWidth > 0 ? Math.max(36, Math.floor(boxes.meta.maxSlotWidth)) + 'px' : null;
+        if (maxWVal) {
+          el.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+          if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+        }
+        const compactText = this._toCompactCurrency(segment.translation);
+        const hasCurrencyCompact = compactText !== segment.translation;
+        const attempts = [];
+        if (hasCurrencyCompact) {
+          attempts.push({ name: 'compact-yen', fit: 'wrap', text: compactText, allowWrapGrowth: true });
+        } else {
+          attempts.push({ name: 'wrap', fit: 'wrap', text: null, allowWrapGrowth: true });
+        }
+        attempts.push(
+          { name: 'shrink-1', fit: 'wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true },
+          { name: 'shrink-2', fit: 'wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true }
+        );
+        if (!el.matches?.('input,select,textarea') && (segment.translation.length > 24 || !navigation)) {
+          attempts.push({ name: 'clamp-2', fit: 'wrap shrink-2 clamp-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true });
+        }
+        if (fitControl) {
+          attempts.push({ name: 'ellipsis', fit: 'shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false });
+        }
+
+        let appliedCompactText = false;
+        for (const attempt of attempts) {
+          if (attempt.text && !appliedCompactText) {
+            el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
+            const hadFlowField = el.hasAttribute('data-jrt-flow-field');
+            const hadFlowSmall = el.hasAttribute('data-jrt-flow-small');
+            this._restoreOriginalTextNodes(el);
+            if (hadFlowField) el.setAttribute('data-jrt-flow-field', '1');
+            if (hadFlowSmall) el.setAttribute('data-jrt-flow-small', '1');
+            if (fitControl && fitControl !== el) this._fitControls.set(el, fitControl);
+            if (maxWVal) {
+              el.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+              if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
+            }
+            this._renderTranslatedContent(el, segment, displayMode, mode, attempt.text);
+            appliedCompactText = true;
+          }
+          this._setFit(el, attempt.fit, fitControl);
+          constraint = LayoutSafety.exceedsConstraints(boxes, {
+            allowWrapGrowth: attempt.allowWrapGrowth,
+            clamped: attempt.name === 'clamp-2' || attempt.name === 'ellipsis',
+          });
+          if (!constraint) {
+            segment.fitStrategy = attempt.name;
+            if ((attempt.name === 'clamp-2' || attempt.name === 'ellipsis') && !el.getAttribute('title')) {
+              el.setAttribute('title', segment.translation);
+            }
+            if (navigation) el.setAttribute('data-jrt-compact-nav', '1');
+            break;
+          }
+        }
+      } else if (navigation) {
+        const navBox = boxes.find(b => b.control || b.node === el);
+        if (navBox && navBox.node.getBoundingClientRect?.().height > navBox.height + 2) {
+          el.setAttribute('data-jrt-compact-nav', '1');
+        }
+      }
+
+      segment.layoutIssue = constraint || null;
+      if (constraint) {
+        el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
+        this._restoreOriginalTextNodes(el);
+        el.removeAttribute(`data-${CSS_PREFIX}mode`);
+        el.removeAttribute(`data-${CSS_PREFIX}orig-text`);
+        this._origTextNodes.delete(el);
+        LayoutSafety.showFallback(el, segment.translation);
+        segment.renderMode = 'layout-fallback';
+        segment.fitStrategy = 'fallback';
+      }
     },
 
     _renderTranslatedContent(el, segment, displayMode, mode, textOverride = null) {
@@ -6863,88 +6295,12 @@
 
       this._renderTranslatedContent(el, segment, displayMode, mode);
 
-      if (canWrap && segment.role === 'heading') {
-        const copy = el.querySelector?.('[data-jrt-prose-copy]');
-        const before = boxes.find(box => box.node === el);
-        if (copy && before && parseFloat(window.getComputedStyle(copy).fontSize) >= 32 &&
-            el.getBoundingClientRect().height > before.height + before.lineHeight * 0.5) {
-          copy.style.setProperty('font-size', '0.85em', 'important');
-          copy.style.setProperty('text-wrap', 'balance', 'important');
-        }
-      }
-
       // If any box intentionally clips with ellipsis, keep full translation on hover title
       if (boxes.some(box => box.hasEllipsis) && !el.getAttribute('title')) {
         el.setAttribute('title', segment.translation);
       }
 
-      let constraint = LayoutSafety.exceedsConstraints(boxes);
-      if (constraint) {
-        if (boxes.meta?.maxSlotWidth > 0 && el.style?.setProperty) {
-          el.style.setProperty('--jrt-fit-max-w', Math.max(36, Math.floor(boxes.meta.maxSlotWidth)) + 'px');
-        }
-        const compactText = this._toCompactCurrency(segment.translation);
-        const hasCurrencyCompact = compactText !== segment.translation;
-        const attempts = [];
-        if (hasCurrencyCompact) {
-          attempts.push({ name: 'compact-yen', fit: 'wrap', text: compactText, allowWrapGrowth: true });
-        } else {
-          attempts.push({ name: 'wrap', fit: 'wrap', text: null, allowWrapGrowth: true });
-        }
-        attempts.push(
-          { name: 'shrink-1', fit: 'wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true },
-          { name: 'shrink-2', fit: 'wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true }
-        );
-        if (!el.matches?.('input,select,textarea') && (segment.translation.length > 24 || !navigation)) {
-          attempts.push({ name: 'clamp-2', fit: 'wrap shrink-2 clamp-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true });
-        }
-        if (el.matches?.('button,a,label,[role="button"],[role="tab"],[role="menuitem"]')) {
-          attempts.push({ name: 'ellipsis', fit: 'shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false });
-        }
-
-        for (const attempt of attempts) {
-          this._setFit(el, attempt.fit);
-          if (attempt.text) {
-            el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
-            this._restoreOriginalTextNodes(el);
-            if (boxes.meta?.maxSlotWidth > 0 && el.style?.setProperty) {
-              el.style.setProperty('--jrt-fit-max-w', Math.max(36, Math.floor(boxes.meta.maxSlotWidth)) + 'px');
-            }
-            this._setFit(el, attempt.fit);
-            this._renderTranslatedContent(el, segment, displayMode, mode, attempt.text);
-          }
-          constraint = LayoutSafety.exceedsConstraints(boxes, {
-            allowWrapGrowth: attempt.allowWrapGrowth,
-            clamped: attempt.name === 'clamp-2' || attempt.name === 'ellipsis',
-          });
-          if (!constraint) {
-            segment.fitStrategy = attempt.name;
-            if ((attempt.name === 'clamp-2' || attempt.name === 'ellipsis') && !el.getAttribute('title')) {
-              el.setAttribute('title', segment.translation);
-            }
-            if (navigation) el.setAttribute('data-jrt-compact-nav', '1');
-            break;
-          }
-        }
-      } else if (navigation) {
-        // Keep compact nav styling when navigation items fit tightly
-        const navBox = boxes.find(b => b.control || b.node === el);
-        if (navBox && navBox.node.getBoundingClientRect?.().height > navBox.height + 2) {
-          el.setAttribute('data-jrt-compact-nav', '1');
-        }
-      }
-
-      segment.layoutIssue = constraint || null;
-      if (constraint) {
-        el.querySelector?.(`[data-${CSS_PREFIX}for="${segment.id}"]`)?.remove();
-        this._restoreOriginalTextNodes(el);
-        el.removeAttribute(`data-${CSS_PREFIX}mode`);
-        el.removeAttribute(`data-${CSS_PREFIX}orig-text`);
-        this._origTextNodes.delete(el);
-        LayoutSafety.showFallback(el, segment.translation);
-        segment.renderMode = 'layout-fallback';
-        segment.fitStrategy = 'fallback';
-      }
+      this._verifyAndFit(segment, el, displayMode, mode, navigation, canWrap, boxes);
     },
 
     _removeTranslation(segmentId, rootDoc = (typeof document !== 'undefined' ? document : null), preserveSiteText = false) {
@@ -7073,14 +6429,9 @@
   // ============================================================
 
   const LayoutSafety = {
-    isAtHome: typeof location !== 'undefined' && /(^|\.)athome\.jp$/i.test(location.hostname),
-    isSuumo:  typeof location !== 'undefined' && /(^|\.)suumo\.jp$/i.test(location.hostname),
-    isHomes:  typeof location !== 'undefined' && /(^|\.)homes\.co\.jp$/i.test(location.hostname),
-    isERoom: typeof location !== 'undefined' && /(^|\.)e-room\.co$/i.test(location.hostname),
-
     installSiteStyles() {
       const css = `
-        /* Universal Flex/Grid Card & Banner Overflow Guard across all Japanese websites (v2.0.0 Stage 4) */
+        /* Universal Flex/Grid Card & Banner Overflow Guard across all Japanese websites (domain-agnostic) */
         a:has([data-${CSS_PREFIX}orig-text]) > div:not([class*="icon"]):not([class*="img"]):not([class*="thumb"]),
         li:has([data-${CSS_PREFIX}orig-text]) > div:not([class*="icon"]):not([class*="img"]):not([class*="thumb"]),
         article:has([data-${CSS_PREFIX}orig-text]) > div:not([class*="icon"]):not([class*="img"]):not([class*="thumb"]) {
@@ -7095,10 +6446,6 @@
         [data-${CSS_PREFIX}draft="1"] {
           opacity: 0.94;
         }
-        ${this.isERoom ? `
-        .dict-cat-banner-card:has(.dict-cat-banner-label[data-${CSS_PREFIX}orig-text]) > div:not(.dict-cat-banner-icon) { min-width: 0; max-width: 100%; width: 100%; }
-        .dict-cat-banner-label[data-${CSS_PREFIX}orig-text] { white-space: normal !important; overflow-wrap: anywhere !important; max-width: 100%; }
-        ` : ''}
         .${CSS_PREFIX}translation {
           min-width: 0;
           word-break: normal !important;
@@ -7108,33 +6455,8 @@
           text-align: inherit;
           text-align-last: auto !important;
         }
-
-        html[data-${CSS_PREFIX}site="athome"] .${CSS_PREFIX}translation {
-          font-size: 0.88em;
-          line-height: 1.35;
-        }
-
-        @media (max-width: 768px) {
-          html[data-${CSS_PREFIX}site="athome"] table td > .${CSS_PREFIX}translation,
-          html[data-${CSS_PREFIX}site="athome"] table th > .${CSS_PREFIX}translation {
-            max-width: 100%;
-            overflow-wrap: break-word;
-          }
-          html[data-${CSS_PREFIX}site="athome"] dl dd > .${CSS_PREFIX}translation {
-            display: inline-block;
-            max-width: 100%;
-          }
-        }
       `;
       injectStyleElement(`${CSS_PREFIX}site-styles`, css);
-
-      if (typeof document !== 'undefined' && document.documentElement) {
-        if (this.isAtHome && (State.settings?.enableAtHomeAdapter !== false)) {
-          document.documentElement.setAttribute(`data-${CSS_PREFIX}site`, 'athome');
-        } else {
-          document.documentElement.removeAttribute(`data-${CSS_PREFIX}site`);
-        }
-      }
     },
 
     isConstrainedCardText(el) {
@@ -7228,19 +6550,28 @@
         const lineHeight = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 16) * 1.2;
         const rect = node.getBoundingClientRect();
         if (!rect.width || !rect.height) continue;
-        if (node !== el && rect.width < vw * 0.92 && rect.right <= vw + 4) {
+        const clipsX = /hidden|clip/.test(style.overflowX);
+        const clipsY = /hidden|clip/.test(style.overflowY);
+        const explicitWidth = Boolean(node.style?.width || (style.maxWidth && style.maxWidth !== 'none'));
+        const isOwnControlWrapper = node !== el && control && !clipsX && !explicitWidth &&
+          node.matches?.('button,a,label,[role="button"],[role="tab"],[role="menuitem"]');
+        if (node !== el && !isOwnControlWrapper && rect.width < vw * 0.92 && rect.right <= vw + 4) {
           tightestRight = Math.min(tightestRight, rect.right);
           const pStyle = node.parentElement && node.parentElement !== el.ownerDocument?.body ? window.getComputedStyle(node.parentElement) : null;
-          const isColumn = /flex|grid|table/.test(pStyle?.display || '') || /card|item|col|box|cell|aside|sidebar/i.test(node.className || '') ||
-            /^(TD|TH|LI|ARTICLE|ASIDE|SECTION)$/.test(node.tagName);
+          const isFlexNavItem = node.tagName === 'LI' && /flex/.test(pStyle?.display || '') &&
+            Boolean(node.closest?.('nav,header,[role="navigation"],[role="menubar"],[role="tablist"]'));
+          const isColumn = !isFlexNavItem && (
+            /grid|table/.test(pStyle?.display || '') ||
+            (/flex/.test(pStyle?.display || '') && rect.width >= 120) ||
+            /card|item|col|box|cell|aside|sidebar/i.test(node.className || '') ||
+            /^(TD|TH|ARTICLE|ASIDE|SECTION)$/.test(node.tagName)
+          );
           if (isColumn && columnAncestors.length < 6) {
             columnAncestors.push({ node, origWidth: rect.width, origRight: rect.right });
           }
         }
         if (depth >= 9) continue;
 
-        const clipsX = /hidden|clip/.test(style.overflowX);
-        const clipsY = /hidden|clip/.test(style.overflowY);
         const clips = /hidden|clip|scroll|auto/.test(style.overflowX + ' ' + style.overflowY);
         const hasEllipsis = (style.textOverflow === 'ellipsis' && clipsX) ||
           (parseInt(style.webkitLineClamp, 10) > 0 && clipsY);
@@ -7252,7 +6583,6 @@
         const flowField = canWrap && node === el;
         const popup = !insidePopup && navigationRoot && node !== navigationRoot &&
           (style.position === 'absolute' || node.matches('[role="menu"]'));
-        const explicitWidth = Boolean(node.style?.width || (style.maxWidth && style.maxWidth !== 'none'));
         // Allow ONLY unstyled non-button <label> with clear right margin and no colliding right sibling to grow up to its parent edge
         let freeUnstyledLabel = false;
         if (control && !hasPillChrome && node.tagName === 'LABEL' && !positioned && !clips && !explicitWidth &&
@@ -7289,7 +6619,10 @@
         const rightBound = nearestRightSibLeft !== null ? Math.min(tightestRight, nearestRightSibLeft - 4) : (tightestRight - 2);
         const slotRoom = Math.max(elOrigRect.width, rightBound - elOrigLeft);
         const elHasChrome = el.tagName === 'BUTTON' || el.getAttribute?.('role') === 'button' ||
-          Boolean(boxes[0]?.hasPillChrome);
+          Boolean(boxes[0]?.hasPillChrome) || Boolean(boxes[1]?.control && boxes[1]?.hasPillChrome);
+        const pillMax = elOrigRect.width < 75
+          ? Math.min(slotRoom, Math.max(elOrigRect.width * 1.9, 108))
+          : Math.min(slotRoom, Math.max(elOrigRect.width * 1.25, elOrigRect.width + 20));
         boxes.meta = {
           origLeft: elOrigLeft,
           origRight: elOrigRight,
@@ -7297,7 +6630,7 @@
           tightestRight,
           columnAncestors,
           siblingGuards,
-          maxSlotWidth: elHasChrome ? Math.min(slotRoom, Math.max(elOrigRect.width * 1.25, elOrigRect.width + 16)) : slotRoom,
+          maxSlotWidth: elHasChrome ? pillMax : slotRoom,
         };
       }
       return boxes;
@@ -7714,7 +7047,7 @@
             <span>Автоперевод через Azure</span>
           </label>
           <label class="jrt-radio-item">
-            <input type="checkbox" id="jrt-auto-gemini" />
+            <input type="checkbox" id="jrt-auto-gemini" checked />
             <span>Контекстный перевод (Gemini → GroqCloud)</span>
           </label>
 
@@ -7942,7 +7275,8 @@
         const enabled = e.target.checked;
         await Settings.save({ autoTranslate: enabled });
         State.settings.autoTranslate = enabled;
-        if (enabled && Settings.getActiveApiKey(State.settings)) {
+        const hasAnyKey = Boolean(Settings.getActiveApiKey(State.settings) || State.settings.apiKey || State.settings.groqApiKey || await FastNMTClient.getAzureKey());
+        if (enabled && hasAnyKey) {
           State.active = true;
           VisibilityScheduler._fullScan();
           RequestQueue.process();
@@ -8145,8 +7479,9 @@
       });
 
       this._panelEl.querySelector('#jrt-translate-now-btn')?.addEventListener('click', async () => {
-        if (!await FastNMTClient.getAzureKey()) {
-          this.updateStatusBar('Сначала сохраните ключ Azure Translator', 'error');
+        const hasAnyProvider = Boolean(await FastNMTClient.getAzureKey() || State.settings.apiKey || State.settings.groqApiKey);
+        if (!hasAnyProvider) {
+          this.updateStatusBar('Сначала сохраните ключ Azure, Gemini или Groq', 'error');
           return;
         }
         State.active = true;
@@ -8157,8 +7492,9 @@
       });
 
       this._panelEl.querySelector('#jrt-retranslate-btn')?.addEventListener('click', async () => {
-        if (!await FastNMTClient.getAzureKey()) {
-          this.updateStatusBar('Сначала сохраните ключ Azure Translator', 'error');
+        const hasAnyProvider = Boolean(await FastNMTClient.getAzureKey() || State.settings.apiKey || State.settings.groqApiKey);
+        if (!hasAnyProvider) {
+          this.updateStatusBar('Сначала сохраните ключ Azure, Gemini или Groq', 'error');
           return;
         }
         RequestQueue.cancelInFlightOnNavigate();
@@ -8272,6 +7608,9 @@
       const fastNmtToggle = this._panelEl.querySelector('#jrt-fast-nmt-toggle');
       if (fastNmtToggle) fastNmtToggle.checked = State.settings?.useFastNmt !== false;
 
+      const autoGeminiToggle = this._panelEl.querySelector('#jrt-auto-gemini');
+      if (autoGeminiToggle && State.settings) autoGeminiToggle.checked = Boolean(State.settings.autoGeminiRefinement);
+
       const modelSelect = this._panelEl.querySelector('#jrt-model-select');
       if (modelSelect && State.settings?.model) modelSelect.value = State.settings.model;
 
@@ -8380,6 +7719,7 @@
     _lastUrl: typeof location !== 'undefined' ? location.href : '',
     _urlCheckInterval: null,
     _historyHooked: false,
+    _eventsBound: false,
 
     init() {
       if (typeof window === 'undefined') return;
@@ -8406,6 +7746,8 @@
     },
 
     _listenEvents() {
+      if (this._eventsBound) return;
+      this._eventsBound = true;
       const handleNav = () => {
         if (location.href !== this._lastUrl) {
           this._lastUrl = location.href;
@@ -8420,10 +7762,7 @@
       if (typeof document !== 'undefined') {
         const resumeOnActivation = () => {
           if (isPageHidden() || !State.active) return;
-          Promise.all([
-            RequestQueue.loadCrossPageRateState(),
-            TranslationCache.mergeFromStorage(),
-          ]).then(() => {
+          TranslationCache.mergeFromStorage().then(() => {
             VisibilityScheduler.refreshPrioritiesOnScroll();
             RequestQueue.resolveInstantSegments();
             RequestQueue.process();
@@ -8542,6 +7881,11 @@
       }
       const compiled = this.isValidRemoteScript(cached.code, cached.version);
       if (!compiled.valid) {
+        if (compiled.evalBlocked) {
+          // Strict CSP on this site blocks new Function — keep cached runtime for other sites and show manual link
+          this.pendingDownloadVersion = cached.version;
+          return false;
+        }
         if (hasGMdeleteValue) GM.deleteValue(REMOTE_RUNTIME_KEY).catch(() => {});
         return false;
       }
@@ -8581,8 +7925,14 @@
       if (!IS_NODE_TEST && typeof navigator !== 'undefined' && navigator.webdriver) return { skipped: 'webdriver' };
       try {
         const state = await GM.getValue(REMOTE_CHECK_KEY, null);
+        if (state?.status === 'manual-required' && state.availableVersion && this.compareVersions(state.availableVersion, SCRIPT_VERSION) > 0) {
+          this.pendingDownloadVersion = state.availableVersion;
+          if (typeof UI !== 'undefined' && UI.showUpdateNotice) {
+            UI.showUpdateNotice(state.availableVersion, REMOTE_SCRIPT_URL);
+          }
+        }
         if (state?.lastCheckAt && (now - state.lastCheckAt) < REMOTE_CHECK_INTERVAL_MS) {
-          return { skipped: 'cooldown' };
+          return { skipped: 'cooldown', pendingManualVersion: this.pendingDownloadVersion };
         }
         await GM.setValue(REMOTE_CHECK_KEY, { lastCheckAt: now, availableVersion: state?.availableVersion || null });
         const metaText = await this._fetchText(REMOTE_META_URL, 5000);
@@ -8690,8 +8040,6 @@
       Settings.getApiKey(),
       Settings.getGroqApiKey(),
       TranslationCache.load(),
-      RequestQueue.loadCrossPageRateState(),
-      FastNMTClient.loadState(),
     ]);
 
     // Auto-migrate if user previously pasted a `gsk_...` key into the main `jrt_apikey` slot
@@ -8726,6 +8074,9 @@
     RequestQueue.init(State.settings);
     Lifecycle.init();
     UI.init();
+    if (RemoteUpdater.pendingDownloadVersion && RemoteUpdater.compareVersions(RemoteUpdater.pendingDownloadVersion, SCRIPT_VERSION) > 0) {
+      UI.showUpdateNotice(RemoteUpdater.pendingDownloadVersion, REMOTE_SCRIPT_URL);
+    }
 
     if (!State.settings.autoTranslate) {
       State.status = 'ready';

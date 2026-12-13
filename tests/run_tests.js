@@ -1609,10 +1609,15 @@ async function runSuite() {
     assert.strictEqual(VisibilityScheduler.getTranslationQueue().length,600);
   });
 
-  await test('T59: стили e-room позволяют переносить перевод в карточке', () => {
-    const doc=new MiniDocument();global.document=doc;const original=JRT.LayoutSafety.isERoom;JRT.LayoutSafety.isERoom=true;
-    try {JRT.LayoutSafety.installSiteStyles();const css=doc.getElementById('jrt-site-styles').textContent;assert.ok(css.includes('.dict-cat-banner-label[data-jrt-orig-text]'));assert.ok(css.includes('white-space: normal !important'));assert.ok(css.includes('min-width: 0'));}
-    finally {JRT.LayoutSafety.isERoom=original;}
+  await test('T59: универсальные стили карточек позволяют переносить перевод без доменных хаков', () => {
+    const doc=new MiniDocument();global.document=doc;
+    JRT.LayoutSafety.installSiteStyles();
+    const css=doc.getElementById('jrt-site-styles').textContent;
+    assert.ok(css.includes('a:has([data-jrt-orig-text]) > div'));
+    assert.ok(css.includes('overflow-wrap: break-word !important'));
+    assert.ok(css.includes('min-width: 0'));
+    assert.ok(!css.includes('dict-cat-banner'), 'domain-specific e-room CSS must not exist');
+    assert.ok(!css.includes('data-jrt-site="athome"'), 'domain-specific athome CSS must not exist');
   });
 
   await test('T60: Этап 1 — Glossary v9 переводит составные строки, маршруты до станций и налоговые оговорки за 0 API-запросов', () => {
@@ -2552,6 +2557,148 @@ async function runSuite() {
     assert.strictEqual(await Settings.getApiKey(), 'AIza_main_preserved');
     assert.strictEqual(await Settings.getGroqApiKey(), 'gsk_main_preserved');
     JRT.RemoteUpdater._fetchText = prevFetch;
+  });
+
+  await test('T82: (v2.2.0) Long pure-kanji headings, Glossary Nihombashi fix, Gemini fallback preserves context & thinkingConfig retry', async () => {
+    assert.strictEqual(LanguageDetector.isJapaneseText('個人情報保護方針・利用規約同意事項', true), true);
+    assert.strictEqual(LanguageDetector.isJapaneseText('東京都新宿区西新宿二丁目八番一号', true), true);
+    assert.strictEqual(LanguageDetector.isJapaneseText('朝阳区精装修一居室交通便利', true), false);
+    assert.strictEqual(Glossary.lookup('日本橋駅 徒歩3分'), 'ст. Нихомбаси — 3 мин. пешком');
+
+    // Gemini 503 -> fallback 400 (thinkingConfig) -> fallback retry without thinkingConfig preserving contextual prompt & fieldContext
+    GeminiClient._thinkingUnsupportedModels.clear();
+    GeminiClient._unavailableModels.clear();
+    const sentPayloads = [];
+    const prevHandler = mockXhrHandler;
+    let callIdx = 0;
+    mockXhrHandler = opts => {
+      callIdx++;
+      sentPayloads.push({ url: opts.url, body: JSON.parse(opts.data) });
+      setTimeout(() => {
+        if (callIdx === 1) {
+          opts.onload({ status: 503, responseText: '{"error":{"message":"overloaded"}}' });
+        } else if (callIdx === 2) {
+          opts.onload({ status: 400, responseText: '{"error":{"message":"thinkingConfig unsupported"}}' });
+        } else {
+          opts.onload({
+            status: 200,
+            responseText: JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [{ id: 'f1', translation: 'Залог: нет' }] }) }] } }],
+            }),
+          });
+        }
+      }, 2);
+    };
+    try {
+      const res = await GeminiClient.translate(
+        [{ id: 'f1', sourceText: 'なし', role: 'table-cell', fieldContext: { labels: ['敷金'] } }],
+        { apiKey: 'AIza_test_fallback_ctx', model: 'gemini-3.5-flash-lite', fallbackModel: 'gemini-3.6-flash' },
+        { contextual: true, timeoutMs: 15000 }
+      );
+      assert.strictEqual(res.success, true);
+      assert.strictEqual(callIdx, 3);
+      assert.ok(sentPayloads[1].url.includes('gemini-3.6-flash'));
+      assert.ok(sentPayloads[1].body.systemInstruction.parts[0].text.includes('Поля field и context'), 'fallback payload must preserve contextual system prompt');
+      assert.ok(sentPayloads[1].body.contents[0].parts[0].text.includes('敷金'), 'fallback payload must preserve fieldContext');
+      assert.strictEqual(sentPayloads[2].body.generationConfig.thinkingConfig, undefined, 'retry after 400 must omit thinkingConfig');
+      assert.strictEqual(GeminiClient._unavailableModels.has('gemini-3.6-flash'), false, 'fallbackModel must NOT be banned on thinkingConfig 400');
+    } finally {
+      mockXhrHandler = prevHandler;
+    }
+  });
+
+  await test('T83: (v2.2.0) Nested span inside button receives data-jrt-fit-host on button & RemoteUpdater keeps cache on strict CSP', async () => {
+    const origWin = global.window;
+    globalThis.__JRT_TEST_LAYOUT = true;
+    const card = {
+      nodeType: 1, tagName: 'DIV', className: 'item-card', style: {}, children: [],
+      scrollWidth: 240, clientWidth: 240, scrollHeight: 200, clientHeight: 200,
+      ownerDocument: { body: { matches: () => false } }, parentElement: null,
+      matches: () => false, closest: () => null, querySelector: () => null,
+      getBoundingClientRect: () => ({ left: 0, right: 240, top: 0, bottom: 200, width: 240, height: 200 }),
+    };
+    card.parentElement = card.ownerDocument.body;
+    const btnAttrs = new Map();
+    const btnProps = new Map();
+    const spanAttrs = new Map();
+    const spanProps = new Map();
+    const spanText = { nodeType: 3, nodeValue: '部屋選択・詳細へ', parentElement: null };
+    const innerSpan = {
+      nodeType: 1, tagName: 'SPAN', isConnected: true, children: [], childNodes: [spanText],
+      textContent: '部屋選択・詳細へ',
+      style: { setProperty: (k, v) => spanProps.set(k, v), removeProperty: k => spanProps.delete(k) },
+      scrollWidth: 100, clientWidth: 100, scrollHeight: 20, clientHeight: 20,
+      ownerDocument: card.ownerDocument, parentElement: null,
+      getAttribute: k => (spanAttrs.has(k) ? spanAttrs.get(k) : null),
+      setAttribute: (k, v) => spanAttrs.set(k, String(v)),
+      hasAttribute: k => spanAttrs.has(k),
+      removeAttribute: k => spanAttrs.delete(k),
+      matches: sel => /\bspan\b/i.test(sel),
+      closest: sel => (/\bbutton\b/i.test(sel) ? outerBtn : null),
+      querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => {
+        const hostBound = btnAttrs.get('data-jrt-fit-host') === '1';
+        const txt = spanText.nodeValue || '';
+        if (txt.includes('Выбор') && !hostBound) return { left: 100, right: 320, top: 150, bottom: 170, width: 220, height: 20 };
+        if (hostBound) return { left: 100, right: 230, top: 148, bottom: 184, width: 130, height: 36 };
+        return { left: 100, right: 200, top: 150, bottom: 170, width: 100, height: 20 };
+      },
+    };
+    const outerBtn = {
+      nodeType: 1, tagName: 'BUTTON', isConnected: true, children: [innerSpan],
+      style: { setProperty: (k, v) => btnProps.set(k, v), removeProperty: k => btnProps.delete(k) },
+      scrollWidth: 120, clientWidth: 120, scrollHeight: 34, clientHeight: 34,
+      ownerDocument: card.ownerDocument, parentElement: card,
+      getAttribute: k => (btnAttrs.has(k) ? btnAttrs.get(k) : null),
+      setAttribute: (k, v) => btnAttrs.set(k, String(v)),
+      hasAttribute: k => btnAttrs.has(k),
+      removeAttribute: k => btnAttrs.delete(k),
+      matches: sel => /\bbutton\b/i.test(sel),
+      closest: sel => (/\bbutton\b/i.test(sel) ? outerBtn : null),
+      querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => {
+        const hostBound = btnAttrs.get('data-jrt-fit-host') === '1';
+        const txt = spanText.nodeValue || '';
+        if (txt.includes('Выбор') && !hostBound) return { left: 90, right: 330, top: 143, bottom: 177, width: 240, height: 34 };
+        if (hostBound) return { left: 90, right: 235, top: 141, bottom: 187, width: 145, height: 46 };
+        return { left: 90, right: 210, top: 143, bottom: 177, width: 120, height: 34 };
+      },
+    };
+    innerSpan.parentElement = outerBtn;
+    spanText.parentElement = innerSpan;
+    card.children = [outerBtn];
+    global.window = {
+      innerWidth: 1200, innerHeight: 800,
+      getComputedStyle: n => ({
+        display: n === card ? 'block' : (n === outerBtn ? 'inline-flex' : 'inline'),
+        position: 'static', lineHeight: '18px', fontSize: '14px',
+        backgroundColor: n === outerBtn ? 'rgb(0, 112, 243)' : 'rgba(0, 0, 0, 0)',
+        borderLeftWidth: '0px', borderRightWidth: '0px',
+        overflowX: 'visible', overflowY: 'visible', textOverflow: 'clip', webkitLineClamp: 'none',
+        whiteSpace: 'nowrap', maxWidth: 'none', flexWrap: 'nowrap',
+      }),
+    };
+    State.settings = { ...JRT.DEFAULT_SETTINGS, displayMode: 'translation' };
+    const nestedSeg = { id: 't83s', sourceText: '部屋選択・詳細へ', translation: 'Выбор номеров и подробности', element: innerSpan, role: 'button', state: 'translated' };
+    Renderer.render(nestedSeg);
+    assert.strictEqual(innerSpan.hasAttribute('data-jrt-layout-fallback'), false, 'nested span in button must adapt via fit-host without fallback');
+    assert.strictEqual(btnAttrs.get('data-jrt-fit-host'), '1', 'enclosing button must receive data-jrt-fit-host=1');
+    assert.strictEqual(btnAttrs.get('data-jrt-fit'), undefined, 'enclosing button must NOT receive data-jrt-fit (avoids compound font-size shrink)');
+    assert.ok(btnProps.get('--jrt-fit-max-w'), 'enclosing button must receive --jrt-fit-max-w');
+    Renderer._restoreOriginalTextNodes(innerSpan);
+    assert.strictEqual(btnAttrs.get('data-jrt-fit-host'), undefined, 'restore must clean up data-jrt-fit-host on enclosing button');
+    delete globalThis.__JRT_TEST_LAYOUT;
+    global.window = origWin;
+
+    // RemoteUpdater persists manual-required notice even during 24h cooldown
+    const noticeCalls = [];
+    const prevShow = JRT.UI?.showUpdateNotice;
+    if (JRT.UI) JRT.UI.showUpdateNotice = (v, u) => noticeCalls.push({ v, u });
+    await GM.setValue('jrt_remote_update_check_v1', { lastCheckAt: Date.now(), availableVersion: '9.9.9', status: 'manual-required' });
+    const coolRes = await JRT.RemoteUpdater.checkDailyUpdate(Date.now() + 1000);
+    assert.strictEqual(coolRes.skipped, 'cooldown');
+    assert.strictEqual(coolRes.pendingManualVersion, '9.9.9');
+    if (JRT.UI) JRT.UI.showUpdateNotice = prevShow;
   });
 
   RequestQueue.stop();
