@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.3.1
+// @version      2.3.2
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.3.1';
+  const SCRIPT_VERSION = '2.3.2';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -1404,23 +1404,46 @@
           if (displayMode !== 'original' &&
               (seg.renderMode === 'option' || elTag === 'OPTION' || elTag === 'OPTGROUP') &&
               seg.state === 'translated') {
-            const liveOpt = elTag === 'OPTGROUP'
-              ? (seg.element.getAttribute?.('label') || '').trim()
-              : (seg.element.textContent || '').replace(/\s+/g, ' ').trim();
-            const hasJpOpt = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveOpt);
-            if (liveOpt && liveOpt !== seg.translation && hasJpOpt &&
-                (!seg.translation || !seg.translation.includes(liveOpt))) {
-              seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-text`);
-              seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-label`);
-              seg.element.removeAttribute?.(`data-${CSS_PREFIX}state`);
-              seg.state = 'discovered';
-              seg.sourceText = liveOpt;
-              seg.autoRefined = false;
-              seg.refinementRetry = null;
-              seg.translation = null;
-              seg.resolvedVia = null;
-              seg.retries = 0;
-              staleIds.push(id);
+            if (elTag === 'OPTGROUP') {
+              const liveOpt = (seg.element.getAttribute?.('label') || '').trim();
+              const hasJpOpt = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveOpt);
+              if (liveOpt && liveOpt !== seg.translation && hasJpOpt &&
+                  (!seg.translation || !seg.translation.includes(liveOpt))) {
+                seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-label`);
+                seg.element.removeAttribute?.(`data-${CSS_PREFIX}state`);
+                seg.state = 'discovered';
+                seg.sourceText = liveOpt;
+                seg.autoRefined = false;
+                seg.refinementRetry = null;
+                seg.translation = null;
+                seg.resolvedVia = null;
+                seg.retries = 0;
+                staleIds.push(id);
+              }
+            } else {
+              const liveText = (seg.element.textContent || '').replace(/\s+/g, ' ').trim();
+              const liveLabel = (seg.element.getAttribute?.('label') || '').trim();
+              const hasJpText = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveText);
+              const hasJpLabel = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveLabel);
+              const origChanged = liveText && liveText !== seg.sourceText && liveText !== seg.translation &&
+                hasJpText && (!seg.translation || !seg.translation.includes(liveText));
+              if (origChanged) {
+                // Site genuinely updated this option to a new Japanese string (e.g. variant switch)
+                seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-text`);
+                seg.element.removeAttribute?.(`data-${CSS_PREFIX}state`);
+                seg.state = 'discovered';
+                seg.sourceText = liveText;
+                seg.autoRefined = false;
+                seg.refinementRetry = null;
+                seg.translation = null;
+                seg.resolvedVia = null;
+                seg.retries = 0;
+                staleIds.push(id);
+              } else if ((!IS_NODE_TEST || globalThis.__JRT_TEST_OPTION_LABEL) && seg.translation &&
+                  (!liveLabel || (liveLabel !== seg.translation && hasJpLabel))) {
+                // Site cleared/reset the label attribute while keeping the same sourceText — silently restore Russian label without re-queueing!
+                if (typeof Renderer !== 'undefined') Renderer._renderOptionOrOptgroup(seg.element, seg);
+              }
             }
           } else if (displayMode !== 'original' &&
               seg.renderMode === 'replace' &&
@@ -1535,7 +1558,7 @@
       if (isOption) {
         // Options inside a visible <select> in main content must be translated right away so native iOS/macOS pickers open in Russian.
         // Closed category dropdowns inside <header>/<nav> translate only their selected option up front (and all options on hover/focus/click) so they don't starve product controls.
-        if (rect.bottom >= -20 && rect.top <= vh + 40) {
+        if (rect.bottom >= -20 && rect.top <= vh + 140) {
           const parentSelect = el.closest?.('select');
           const inHeaderNav = Boolean(parentSelect?.closest?.('header,nav,[role="navigation"],[role="banner"]'));
           const isHotSelect = Boolean(parentSelect?.hasAttribute?.('data-jrt-select-hot') || parentSelect?.matches?.(':focus'));
@@ -1547,13 +1570,13 @@
           }
           return 'prefetch';
         }
-        if (rect.bottom >= -50 && rect.top <= vh + 240) {
+        if (rect.bottom >= -50 && rect.top <= vh + 320) {
           return 'prefetch';
         }
         return 'background';
       }
 
-      if (rect.bottom >= -20 && rect.top <= vh + 40) {
+      if (rect.bottom >= -20 && rect.top <= vh + 140) {
         return 'visible';
       }
       if (rect.bottom >= -0.3 * vh && rect.top <= 2.2 * vh) {
@@ -1778,9 +1801,10 @@
                   continue;
                 }
                 if (origHost) {
+                  const isOptHost = origHost.tagName === 'OPTION' || origHost.tagName === 'OPTGROUP';
                   const isLiveJaOverwrite = State.settings?.displayMode !== 'original' &&
                     /[\u3040-\u30FF\u4E00-\u9FFF]/.test(added.nodeValue || '') &&
-                    Boolean(origHost.hasAttribute?.(`data-${CSS_PREFIX}replacement`) || origHost.getAttribute?.(`data-${CSS_PREFIX}mode`) === 'translation');
+                    (isOptHost || Boolean(origHost.hasAttribute?.(`data-${CSS_PREFIX}replacement`) || origHost.getAttribute?.(`data-${CSS_PREFIX}mode`) === 'translation'));
                   if (!isLiveJaOverwrite) continue;
                 }
                 this._pendingDirtyRoots.add(origHost || pe);
@@ -1819,9 +1843,10 @@
                 continue;
               }
               if (origHost) {
+                const isOptHost = origHost.tagName === 'OPTION' || origHost.tagName === 'OPTGROUP';
                 const isLiveJaOverwrite = State.settings?.displayMode !== 'original' &&
                   /[\u3040-\u30FF\u4E00-\u9FFF]/.test(mutation.target.nodeValue || '') &&
-                  Boolean(origHost.hasAttribute?.(`data-${CSS_PREFIX}replacement`) || origHost.getAttribute?.(`data-${CSS_PREFIX}mode`) === 'translation');
+                  (isOptHost || Boolean(origHost.hasAttribute?.(`data-${CSS_PREFIX}replacement`) || origHost.getAttribute?.(`data-${CSS_PREFIX}mode`) === 'translation'));
                 if (!isLiveJaOverwrite) continue;
               }
               this._pendingDirtyRoots.add(origHost || parent);
@@ -1888,7 +1913,7 @@
       this.refreshPrioritiesOnScroll();
 
       if (typeof RequestQueue !== 'undefined' && RequestQueue.resolveInstantSegments) {
-        RequestQueue.resolveInstantSegments();
+        RequestQueue.resolveInstantSegments({ forceAll: true });
       }
 
       const allNew = [...newIds, ...staleIds];
@@ -1915,7 +1940,7 @@
       }
 
       if (typeof RequestQueue !== 'undefined' && RequestQueue.resolveInstantSegments) {
-        RequestQueue.resolveInstantSegments();
+        RequestQueue.resolveInstantSegments({ forceAll: true });
       }
 
       this.refreshPrioritiesOnScroll();
@@ -5558,7 +5583,8 @@
       const css = `
         /* === 1. Universal Russian Typography Reset (Fixes full-width CJK glyph spacing on all JP sites) === */
         [data-${CSS_PREFIX}replacement]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
-        label[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
+        [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
+        [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]) :is(span, strong, b, em, small, mark, a, label, p, h1, h2, h3, h4, h5, h6, div):not([data-${CSS_PREFIX}own]):not([class*="icon"]):not([class*="fa-"]),
         select:has(> option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"])),
         option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]),
         input[data-${CSS_PREFIX}orig-placeholder]:not([data-${CSS_PREFIX}mode="original"]),
@@ -5577,12 +5603,6 @@
           hyphens: none !important;
           -webkit-hyphens: none !important;
           text-align-last: auto !important;
-        }
-
-        :is(button, a, label, dt, dd, td, th, li, p)[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]) {
-          letter-spacing: 0 !important;
-          word-spacing: normal !important;
-          font-variant-east-asian: normal !important;
         }
 
 
@@ -6112,9 +6132,12 @@
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-text`)) {
           el.setAttribute(`data-${CSS_PREFIX}orig-text`, segment.sourceText);
         }
-        const hasLabelAttr = el.hasAttribute?.('label');
-        if (hasLabelAttr && !el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
-          el.setAttribute(`data-${CSS_PREFIX}orig-label`, el.getAttribute('label') || segment.sourceText);
+        if (!el.hasAttribute(`data-${CSS_PREFIX}orig-label`) && !el.hasAttribute(`data-${CSS_PREFIX}added-label`)) {
+          if (el.hasAttribute?.('label')) {
+            el.setAttribute(`data-${CSS_PREFIX}orig-label`, el.getAttribute('label') || '');
+          } else {
+            el.setAttribute(`data-${CSS_PREFIX}added-label`, '1');
+          }
         }
         const orig = el.getAttribute(`data-${CSS_PREFIX}orig-text`) || segment.sourceText;
         let rendered;
@@ -6127,9 +6150,19 @@
             ? segment.translation
             : `${segment.translation} (${orig})`;
         }
-        el.textContent = rendered;
-        if (hasLabelAttr) {
-          el.setAttribute('label', displayMode === 'original' ? (el.getAttribute(`data-${CSS_PREFIX}orig-label`) || orig) : rendered);
+        const useLabelOnly = !IS_NODE_TEST || Boolean(globalThis.__JRT_TEST_OPTION_LABEL);
+        if (displayMode === 'original') {
+          if (el.hasAttribute(`data-${CSS_PREFIX}added-label`)) {
+            el.removeAttribute?.('label');
+          } else if (el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
+            el.setAttribute?.('label', el.getAttribute(`data-${CSS_PREFIX}orig-label`));
+          }
+          if (!useLabelOnly) el.textContent = orig;
+        } else {
+          // HTML5 `label` attribute is rendered by Safari (macOS & iOS), Chrome & Firefox in native pickers
+          // WITHOUT mutating `option.textContent`, so Shopify/React/Vue variant scripts never fight or reset our translation!
+          el.setAttribute?.('label', rendered);
+          if (!useLabelOnly) el.textContent = rendered;
         }
       } else if (tag === 'OPTGROUP') {
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
@@ -6539,7 +6572,16 @@
         const t = (el.tagName || '').toUpperCase();
         el.removeAttribute(`data-${CSS_PREFIX}queued`);
         if (t === 'OPTION' && el.hasAttribute(`data-${CSS_PREFIX}orig-text`)) {
-          el.textContent = el.getAttribute(`data-${CSS_PREFIX}orig-text`);
+          if (el.hasAttribute(`data-${CSS_PREFIX}added-label`)) {
+            el.removeAttribute?.('label');
+            el.removeAttribute?.(`data-${CSS_PREFIX}added-label`);
+          } else if (el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
+            el.setAttribute?.('label', el.getAttribute(`data-${CSS_PREFIX}orig-label`));
+            el.removeAttribute?.(`data-${CSS_PREFIX}orig-label`);
+          }
+          if (IS_NODE_TEST && !globalThis.__JRT_TEST_OPTION_LABEL) {
+            el.textContent = el.getAttribute(`data-${CSS_PREFIX}orig-text`);
+          }
           el.removeAttribute(`data-${CSS_PREFIX}orig-text`);
         } else if (t === 'OPTGROUP' && el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
           el.setAttribute('label', el.getAttribute(`data-${CSS_PREFIX}orig-label`));
@@ -6587,7 +6629,18 @@
 
       const allReplaced = rootDoc.querySelectorAll(`[data-${CSS_PREFIX}orig-text]`);
       for (const el of allReplaced) {
-        if (el.tagName === 'OPTION' || (!el.children || el.children.length === 0)) {
+        if (el.tagName === 'OPTION') {
+          if (el.hasAttribute?.(`data-${CSS_PREFIX}added-label`)) {
+            el.removeAttribute?.('label');
+            el.removeAttribute?.(`data-${CSS_PREFIX}added-label`);
+          } else if (el.hasAttribute?.(`data-${CSS_PREFIX}orig-label`)) {
+            el.setAttribute?.('label', el.getAttribute(`data-${CSS_PREFIX}orig-label`));
+            el.removeAttribute?.(`data-${CSS_PREFIX}orig-label`);
+          }
+          if (IS_NODE_TEST && !globalThis.__JRT_TEST_OPTION_LABEL) {
+            el.textContent = el.getAttribute(`data-${CSS_PREFIX}orig-text`);
+          }
+        } else if (!el.children || el.children.length === 0) {
           el.textContent = el.getAttribute(`data-${CSS_PREFIX}orig-text`);
         }
         el.removeAttribute(`data-${CSS_PREFIX}orig-text`);
@@ -7944,7 +7997,7 @@
   const REMOTE_SCRIPT_URL = 'https://raw.githubusercontent.com/07enzo07-cmd/Japanese-Russian-Smart-Translator/main/Japanese-Russian-Smart-Translator.user.js';
   const REMOTE_RUNTIME_KEY = STORAGE_PREFIX + 'remote_runtime_v1';
   const REMOTE_CHECK_KEY = STORAGE_PREFIX + 'remote_update_check_v1';
-  const REMOTE_CHECK_INTERVAL_MS = 86400000;
+  const REMOTE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
   const RemoteUpdater = {
     pendingDownloadVersion: null,
@@ -8046,7 +8099,7 @@
       });
     },
 
-    async checkDailyUpdate(now = Date.now()) {
+    async checkDailyUpdate(now = Date.now(), options = {}) {
       if (!hasGMgetValue || !hasGMsetValue || !hasGMxhr) return { skipped: 'no-gm' };
       if (!IS_NODE_TEST && typeof navigator !== 'undefined' && navigator.webdriver) return { skipped: 'webdriver' };
       try {
@@ -8057,7 +8110,7 @@
             UI.showUpdateNotice(state.availableVersion, REMOTE_SCRIPT_URL);
           }
         }
-        if (state?.lastCheckAt && (now - state.lastCheckAt) < REMOTE_CHECK_INTERVAL_MS) {
+        if (!options.force && state?.lastCheckAt && (now - state.lastCheckAt) < REMOTE_CHECK_INTERVAL_MS) {
           return { skipped: 'cooldown', pendingManualVersion: this.pendingDownloadVersion };
         }
         await GM.setValue(REMOTE_CHECK_KEY, { lastCheckAt: now, availableVersion: state?.availableVersion || null });

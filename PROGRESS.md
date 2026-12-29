@@ -203,3 +203,13 @@
   - Вместо `qwen/qwen3.8-27b` (`1000 OTPM`, ловил `429` за 16 сек) введена **3-модельная ротация Groq** (`openai/gpt-oss-120b` → `openai/gpt-oss-20b` → `qwen/qwen3.8-27b`) с независимыми счётчиками GM, пер-модельным `_groqModelCooldowns` и пропорциональным `max_tokens`; пауза на `503` Gemini снижена до `5 с`; короткие `<option>` после GTX не сжигают токены LLM; закрытые `<select>` в `<header>`/`<nav>` не воруют приоритет у карточки товара.
   - В `SegmentCollector.detectStale` добавлено отслеживание живой SPA-перезаписи `<option>`/`<optgroup>` (`renderMode === 'option'`), в `Renderer._toCompactCurrency` добавлено `(с налогом)` → `(с нал.)`.
 - **Проверки:** `cmp -s` (`.user.js` ↔ `.txt` и Safari Userscripts) — OK; `node --check` — OK; `node tests/azure_pilot.cjs` (включая Stage 10–12) — PASS; `node tests/run_tests.js` — **85 из 85 PASS**.
+
+## 29 декабря 2026 — Версия 2.3.2 (HTML5 `<option label>` без мерцания, типографика заголовков, стабильный кэш и автообновление каждые 4 ч)
+
+- **Обе ветки обновлены до `2.3.2`** ([Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js), [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js), `.txt`, оба `.meta.js`).
+- **Исправлено по `логи_2.rtf` и скриншоту `tansu-gen.jp`:**
+  - Перевод `<option>` переведён на HTML5-атрибут `label` без перезаписи `option.textContent` — JS магазинов (Shopify/React) больше не сбрасывает выпадающие списки обратно на японский и не вызывает цикличное мерцание (`instant_resolved: 9`).
+  - Сброс японского шрифта и `letter-spacing: 0` расширен на все `[data-jrt-orig-text]` и вложенные `h1–h6`/`span`/`div` (убрана разрядка в заголовках и кнопках).
+  - `resolveInstantSegments({ forceAll: true })` в `_fullScan`/`_targetedScan` + буфер видимости `+140 px` устранили рандомный пропуск кэшированных блоков у нижнего края экрана («Наличие и сроки отгрузки»).
+  - Автопроверка обновлений ускорена с 24 ч до 4 ч, добавлена кнопка «🔄 Проверить обновление» (`force: true`) и оранжевый индикатор на FAB при CSP-обновлении.
+- **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` — PASS; `node tests/run_tests.js` — **86 из 86 PASS**.

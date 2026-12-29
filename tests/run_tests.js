@@ -2817,6 +2817,68 @@ async function runSuite() {
     assert.ok(compact.includes('Дост. 0 ¥') && compact.includes('8 999 ¥') && compact.includes('(с нал.)'), compact);
   });
 
+  await test('T86: (v2.3.2) Non-destructive HTML5 <option label="..."> prevents Shopify/JS flicker, universal heading typography & force RemoteUpdater', async () => {
+    globalThis.__JRT_TEST_OPTION_LABEL = true;
+    try {
+      SegmentCollector.segments.clear();
+      State.detection = { isJapanese: true };
+      State.settings = { ...JRT.DEFAULT_SETTINGS, displayMode: 'translation' };
+      const attrs = new Map();
+      const optEl = {
+        nodeType: 1, tagName: 'OPTION', isConnected: true, children: [], childNodes: [],
+        textContent: 'スノーグレー【在庫有】',
+        getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: k => attrs.delete(k),
+        hasAttribute: k => attrs.has(k),
+        matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      };
+      const optSeg = {
+        id: 'optLbl1', element: optEl, role: 'option', renderMode: 'option',
+        sourceText: 'スノーグレー【在庫有】', translation: 'Снежно-серый [В наличии]', state: 'translated',
+      };
+      SegmentCollector.segments.set('optLbl1', optSeg);
+      Renderer.render(optSeg);
+
+      // 1. Browser mode sets label attribute WITHOUT touching textContent
+      assert.strictEqual(optEl.textContent, 'スノーグレー【在庫有】', 'option.textContent must stay native Japanese so site JS never fights');
+      assert.strictEqual(optEl.getAttribute('label'), 'Снежно-серый [В наличии]', 'option label attribute must hold Russian translation');
+      assert.strictEqual(optEl.getAttribute('data-jrt-added-label'), '1');
+
+      // 2. Repeated detectStale calls with unchanged Japanese textContent produce ZERO stale resets (zero flicker!)
+      assert.deepStrictEqual(SegmentCollector.detectStale(), [], 'unchanged option.textContent must NOT trigger stale/flicker loop');
+
+      // 3. If site script clears label while keeping same textContent, detectStale silently restores Russian label with 0 API calls
+      optEl.removeAttribute('label');
+      assert.deepStrictEqual(SegmentCollector.detectStale(), [], 'cleared label with same source must restore silently without re-queue');
+      assert.strictEqual(optEl.getAttribute('label'), 'Снежно-серый [В наличии]');
+
+      // 4. If site genuinely switches variant textContent to a new Japanese string, detectStale re-queues it
+      optEl.textContent = 'スノーグレー【予約】';
+      assert.deepStrictEqual(SegmentCollector.detectStale(), ['optLbl1'], 'genuinely changed variant text must trigger stale re-translation');
+      assert.strictEqual(optSeg.sourceText, 'スノーグレー【予約】');
+
+      // 5. Original mode cleanly removes added label attribute
+      State.settings.displayMode = 'original';
+      optSeg.state = 'translated';
+      optSeg.translation = 'Снежно-серый [Предзаказ]';
+      Renderer._renderOptionOrOptgroup(optEl, optSeg);
+      assert.strictEqual(optEl.hasAttribute('label'), false, 'original mode must remove added label attribute');
+    } finally {
+      delete globalThis.__JRT_TEST_OPTION_LABEL;
+    }
+
+    // 6. Force RemoteUpdater bypasses cooldown
+    const prevFetch = JRT.RemoteUpdater._fetchText;
+    let fetches = 0;
+    JRT.RemoteUpdater._fetchText = async () => { fetches++; return '// @version 2.3.2'; };
+    await GM.setValue('jrt_remote_update_check_v1', { lastCheckAt: Date.now() });
+    const forced = await JRT.RemoteUpdater.checkDailyUpdate(Date.now() + 1000, { force: true });
+    assert.strictEqual(fetches, 1, 'force:true must bypass cooldown and query GitHub immediately');
+    assert.strictEqual(forced.status, 'up-to-date');
+    JRT.RemoteUpdater._fetchText = prevFetch;
+  });
+
   RequestQueue.stop();
 
   console.log(`\n======================================================`);
