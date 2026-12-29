@@ -1416,6 +1416,56 @@ async function runV210Tests() {
   const compactTax = j.Renderer._toCompactCurrency('Бесплатная доставка 8 999 иен (с налогом)');
   assert.ok(compactTax.includes('(с нал.)') && compactTax.includes('Дост. 0 ¥') && compactTax.includes('8 999 ¥'), compactTax);
 
+  // --- Stage 13 (v2.4.0): Pure-Neural default (no GTX draft when LLM keys exist) & Cerebras Cloud integration ---
+  assert.equal(j.DEFAULT_SETTINGS.useGtxDraft, false, 'v2.4.0 must disable rough GTX draft by default');
+  store.clear();
+  queue._groqModelCooldowns.clear();
+  j.SegmentCollector.segments.clear();
+  j.State.active = true;
+  j.State.settings = {
+    ...j.DEFAULT_SETTINGS,
+    useFastNmt: false,
+    useGtxDraft: false,
+    apiKey: 'AIza_cb_test',
+    groqApiKey: 'gsk_cb_test_12345678901234567890',
+    cerebrasApiKey: 'csk-test-cerebras-key-1234567890',
+    model: 'gemini-3.5-flash-lite',
+    autoGeminiRefinement: true,
+    displayMode: 'translation',
+  };
+  assert.equal(queue._isNeuralPrimary(), true, 'Pure-Neural mode must stay active when useGtxDraft is false');
+  const cbEl = {
+    isConnected: true, tagName: 'SPAN', textContent: '高反発タイプ',
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: () => {}, removeAttribute: () => {}, hasAttribute: () => false, getAttribute: () => null,
+    matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 160, bottom: 190, left: 10, right: 200, width: 190, height: 30 }),
+  };
+  j.SegmentCollector.segments.set('cb1', {
+    id: 'cb1', role: 'button', sourceText: cbEl.textContent, element: cbEl,
+    state: 'discovered', priority: 'visible',
+  });
+  let cbUrl = '';
+  let cbModel = '';
+  request = opts => {
+    cbUrl = opts.url;
+    const body = JSON.parse(opts.data);
+    cbModel = body.model;
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ items: [{ id: 'cb1', translation: 'С повышенной упругостью' }] }) } }],
+        usage: { total_tokens: 180 },
+      }),
+    });
+  };
+  queue.scheduleVisibleRefinement(10);
+  await new Promise(r => setTimeout(r, 400));
+  assert.ok(cbUrl.includes('api.cerebras.ai'), 'when cerebrasApiKey is set, Cerebras (~0.35s) must lead the neural relay');
+  assert.equal(cbModel, 'gpt-oss-120b');
+  assert.equal(j.SegmentCollector.segments.get('cb1').translation, 'С повышенной упругостью');
+  if (queue._refineTimer) { clearTimeout(queue._refineTimer); queue._refineTimer = null; }
+
   j.SegmentCollector.segments.clear();
   j.State.active = false;
 }

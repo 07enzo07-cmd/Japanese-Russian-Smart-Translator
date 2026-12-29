@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Japanese Russian Smart Translator — Azure Pilot
+// @name         JP-RU
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.3.3
-// @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
+// @version      2.4.0
+// @description  v2.4.0 — Быстрый нейросетевой переводчик JP → RU для Safari (Cerebras + Groq + Gemini, без Azure и без ломки вёрстки)
 // @match        *://*/*
 // @run-at       document-start
 // @inject-into  content
@@ -13,6 +13,7 @@
 // @grant        GM.addStyle
 // @connect      generativelanguage.googleapis.com
 // @connect      api.groq.com
+// @connect      api.cerebras.ai
 // @connect      api.cognitive.microsofttranslator.com
 // @connect      translate.googleapis.com
 // @connect      raw.githubusercontent.com

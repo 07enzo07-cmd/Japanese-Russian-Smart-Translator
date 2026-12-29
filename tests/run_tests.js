@@ -2946,6 +2946,55 @@ async function runSuite() {
     }
   });
 
+  await test('T88: (v2.4.0) detectStale recovers mixed JP+RU heading (site copied button text into H4 span) & applies cyrillic-copy typography', async () => {
+    SegmentCollector.segments.clear();
+    State.detection = { isJapanese: true };
+    State.settings = { ...JRT.DEFAULT_SETTINGS, displayMode: 'translation' };
+    const spanAttrs = new Map();
+    const copiedSpan = {
+      nodeType: 1, tagName: 'SPAN', isConnected: true, children: [],
+      childNodes: [{ nodeType: 3, nodeValue: 'Тип высокого отталкивания' }],
+      textContent: 'Тип высокого отталкивания',
+      getAttribute: k => (spanAttrs.has(k) ? spanAttrs.get(k) : null),
+      setAttribute: (k, v) => spanAttrs.set(k, String(v)),
+      removeAttribute: k => spanAttrs.delete(k),
+      hasAttribute: k => spanAttrs.has(k),
+      matches: sel => /span/i.test(sel),
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      style: { removeProperty: () => {} },
+    };
+    const h4Attrs = new Map([['data-jrt-state', 'translated'], ['data-jrt-orig-text', 'タイプ選択 高反発タイプ']]);
+    const prefixNode = { nodeType: 3, nodeValue: 'Выбор типа: С повышенной упругостью' };
+    const h4El = {
+      nodeType: 1, tagName: 'H4', isConnected: true, children: [copiedSpan],
+      childNodes: [prefixNode, copiedSpan],
+      get textContent() { return (prefixNode.nodeValue || '') + (copiedSpan.textContent || ''); },
+      getAttribute: k => (h4Attrs.has(k) ? h4Attrs.get(k) : null),
+      setAttribute: (k, v) => h4Attrs.set(k, String(v)),
+      removeAttribute: k => h4Attrs.delete(k),
+      hasAttribute: k => h4Attrs.has(k),
+      matches: sel => /h4/i.test(sel),
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [copiedSpan],
+      style: { removeProperty: () => {} },
+    };
+    Renderer._origTextNodes.set(h4El, [
+      { node: prefixNode, orig: 'タイプ選択 ', rendered: 'Выбор типа: С повышенной упругостью' },
+    ]);
+    SegmentCollector.segments.set('h4mix', {
+      id: 'h4mix', element: h4El, role: 'heading', renderMode: 'replace',
+      sourceText: 'タイプ選択 高反発タイプ',
+      translation: 'Выбор типа: С повышенной упругостью',
+      state: 'translated',
+    });
+    // Site copies Russian button text into child span, then our prefix restores to 'タイプ選択 ' — total text is 25 Cyrillic chars vs 4 JP chars!
+    prefixNode.nodeValue = 'タイプ選択 ';
+    const stale = SegmentCollector.detectStale();
+    assert.deepStrictEqual(stale, ['h4mix'], 'mixed JP+RU heading must NOT be dropped by isCyrillicText in detectStale');
+    assert.strictEqual(h4Attrs.get('data-jrt-cyrillic-copy'), '1', 'heading must get data-jrt-cyrillic-copy=1 immediately');
+    assert.strictEqual(spanAttrs.get('data-jrt-cyrillic-copy'), '1', 'child span with copied Cyrillic must get data-jrt-cyrillic-copy=1');
+    assert.strictEqual(SegmentCollector.segments.get('h4mix').state, 'discovered');
+  });
+
   RequestQueue.stop();
 
   console.log(`\n======================================================`);

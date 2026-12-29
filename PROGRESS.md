@@ -219,3 +219,11 @@
 - **Обе ветки обновлены до `2.3.3`** ([Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js), [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js), `.txt`, оба `.meta.js`).
 - **Сделано:** крупный модальный баннер обновления по центру экрана (`UI.showUpdateBanner`, с отсрочкой на 24 ч) при CSP-блокировке `RemoteUpdater`; универсальный сброс CJK-разрядки (`data-jrt-cyrillic-copy="1"`) и сохранение перевода смешанных заголовков, куда JS сайта скопировал русский текст; мгновенная перерисовка закрытого `<select>` в Safari (`selectedIndex = curIdx`) и немедленный fallback на LLM при отказе GTX.
 - **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` — PASS; `node tests/run_tests.js` — **87 из 87 PASS**.
+
+## 29 декабря 2026 — Версия 2.4.0 (`JP-RU`: чистый нейроперевод + Cerebras 1M/день + коренной фикс `detectStale` смешанных заголовков)
+
+- **Обе ветки обновлены до `2.4.0`** (`@name JP-RU`, `@description v2.4.0 — ...`, `@connect api.cerebras.ai`, синхронизированы оба `.meta.js` и `.txt`).
+- **Коренной фикс смешанных JP+RU заголовков:** `detectStale()` больше не бросает `<h4>タイプ選択 <span>Русский текст</span></h4>` после копирования текста кнопки сайтом — сразу ставит `data-jrt-cyrillic-copy="1"` на родителя и детей и переводит японский префикс.
+- **Чистый нейроперевод без GTX-калек + Cerebras Cloud:** `useGtxDraft: false` по умолчанию, быстрая эстафета `Cerebras (1M ток/день, 30 RPM) ↔ Groq (3 модели, 30 RPM) ↔ Gemini (12 RPM)` со стартом `100 мс`.
+- **Safari на Mac:** обновлён в `~/Library/Containers/com.userscripts.macos.Userscripts-Extension/Data/Documents/scripts/JP-RU.user.js` (старый `Azure-Pilot.user.js` удалён, в папке ровно 1 файл).
+- **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` (Stage 1–13) — PASS; `node tests/run_tests.js` (T01–T88) — **88 из 88 PASS**.

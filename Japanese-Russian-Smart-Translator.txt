@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.3.3
+// @version      2.4.0
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.3.3';
+  const SCRIPT_VERSION = '2.4.0';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -1301,6 +1301,11 @@
         for (const el of candidates) {
           if (count >= limit) break;
           if (this.elementToId.has(el)) continue;
+          if (pageIsJapanese && !el.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) &&
+              !el.closest?.(this.OWN_SELECTOR) &&
+              /[А-Яа-яЁё]/.test(el.textContent || '')) {
+            el.setAttribute?.(`data-${CSS_PREFIX}cyrillic-copy`, '1');
+          }
           if (!this.shouldCollectElement(el, pageIsJapanese)) continue;
 
           const text = this.extractText(el);
@@ -1468,7 +1473,22 @@
                 Renderer._removeTranslation(id, undefined, true);
               }
               const cleanLive = this.extractText(seg.element, true);
-              if (cleanLive && LanguageDetector.isJapaneseText(cleanLive, pageIsJapanese)) {
+              if (cleanLive && /[А-Яа-яЁё]/.test(cleanLive)) {
+                seg.element.setAttribute?.(`data-${CSS_PREFIX}cyrillic-copy`, '1');
+                if (seg.element.querySelectorAll) {
+                  for (const ch of seg.element.querySelectorAll('span,strong,b,em,small,mark,div,p,a,label')) {
+                    if (!ch.closest?.(this.OWN_SELECTOR) && /[А-Яа-яЁё]/.test(ch.textContent || '')) {
+                      ch.setAttribute?.(`data-${CSS_PREFIX}cyrillic-copy`, '1');
+                    }
+                  }
+                }
+              }
+              const stillHasJp = Boolean(cleanLive && (
+                LanguageDetector.isJapaneseText(cleanLive, pageIsJapanese) ||
+                this.hasDirectJapaneseTextNode(seg.element, pageIsJapanese) ||
+                (pageIsJapanese && /[\u3040-\u30FF\u4E00-\u9FFF]{2,}/.test(cleanLive))
+              ));
+              if (stillHasJp) {
                 seg.state = 'discovered';
                 seg.sourceText = cleanLive;
                 seg.autoRefined = false;
@@ -2205,6 +2225,10 @@
       ['カラー',         'Цвет'],
       ['サイズ',         'Размер'],
       ['チャット',       'Чат'],
+      ['通常タイプ',     'Обычный тип'],
+      ['タイプ選択',     'Выбор типа'],
+      ['サイズ選択',     'Выбор размера'],
+      ['カラーをご選択ください', 'Выберите цвет'],
       ['在庫数',         'На складе'],
       ['付属品',         'Комплектация'],
       ['メーカー',       'Производитель'],
