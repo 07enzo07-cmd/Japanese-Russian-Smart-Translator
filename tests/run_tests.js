@@ -2879,6 +2879,73 @@ async function runSuite() {
     JRT.RemoteUpdater._fetchText = prevFetch;
   });
 
+  await test('T87: (v2.3.3) Cyrillic-copy heading typography & mixed JP+RU heading collection + WebKit selected <option> repaint', async () => {
+    // 1. Heading with direct Japanese prefix + site-copied Russian child span gets data-jrt-cyrillic-copy=1 AND is still collected so JP prefix translates
+    SegmentCollector.reset();
+    State.detection = { isJapanese: true };
+    const spanAttrs = new Map();
+    const ruSpan = {
+      nodeType: 1, tagName: 'SPAN', isConnected: true, children: [],
+      childNodes: [{ nodeType: 3, nodeValue: 'Тип с повышенной упругостью' }],
+      textContent: 'Тип с повышенной упругостью',
+      getAttribute: k => (spanAttrs.has(k) ? spanAttrs.get(k) : null),
+      setAttribute: (k, v) => spanAttrs.set(k, String(v)),
+      hasAttribute: k => spanAttrs.has(k),
+      matches: sel => /span/i.test(sel),
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ width: 200, height: 22, top: 100, bottom: 122 }),
+    };
+    const h4Attrs = new Map();
+    const h4 = {
+      nodeType: 1, tagName: 'H4', isConnected: true, children: [ruSpan],
+      childNodes: [{ nodeType: 3, nodeValue: 'タイプ選択 ' }, ruSpan],
+      textContent: 'タイプ選択 Тип с повышенной упругостью',
+      getAttribute: k => (h4Attrs.has(k) ? h4Attrs.get(k) : null),
+      setAttribute: (k, v) => h4Attrs.set(k, String(v)),
+      hasAttribute: k => h4Attrs.has(k),
+      matches: sel => /h4/i.test(sel),
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [ruSpan],
+      getBoundingClientRect: () => ({ width: 300, height: 28, top: 100, bottom: 128 }),
+    };
+    const root = {
+      nodeType: 1, ownerDocument: { documentElement: { getAttribute: () => 'ja' } },
+      matches: () => false,
+      querySelectorAll: () => [h4, ruSpan],
+    };
+    const collected = SegmentCollector.collect(root);
+    assert.strictEqual(h4Attrs.get('data-jrt-cyrillic-copy'), '1', 'mixed JP+RU heading must get data-jrt-cyrillic-copy=1 for Russian typography');
+    assert.strictEqual(spanAttrs.get('data-jrt-cyrillic-copy'), '1', 'site-copied Russian span must get data-jrt-cyrillic-copy=1');
+    assert.strictEqual(collected.length, 1, 'mixed heading with direct JP text node must still be collected for translation');
+    assert.strictEqual(SegmentCollector.segments.get(collected[0]).element, h4);
+
+    // 2. Selected <option> triggers WebKit select.selectedIndex repaint when label is applied
+    globalThis.__JRT_TEST_OPTION_LABEL = true;
+    try {
+      let repaintCount = 0;
+      let curIdx = 0;
+      const parentSelect = {
+        tagName: 'SELECT',
+        get selectedIndex() { return curIdx; },
+        set selectedIndex(v) { curIdx = v; repaintCount++; },
+      };
+      const optAttrs = new Map();
+      const selOpt = {
+        nodeType: 1, tagName: 'OPTION', isConnected: true, selected: true, textContent: 'カラーをご選択ください',
+        getAttribute: k => (optAttrs.has(k) ? optAttrs.get(k) : null),
+        setAttribute: (k, v) => optAttrs.set(k, String(v)),
+        removeAttribute: k => optAttrs.delete(k),
+        hasAttribute: k => optAttrs.has(k),
+        closest: sel => (sel === 'select' ? parentSelect : null),
+      };
+      State.settings = { ...JRT.DEFAULT_SETTINGS, displayMode: 'translation' };
+      Renderer._renderOptionOrOptgroup(selOpt, { sourceText: 'カラーをご選択ください', translation: 'Выберите цвет' });
+      assert.strictEqual(optAttrs.get('label'), 'Выберите цвет');
+      assert.strictEqual(repaintCount, 1, 'selected option must trigger select.selectedIndex repaint for closed Safari combo box');
+    } finally {
+      delete globalThis.__JRT_TEST_OPTION_LABEL;
+    }
+  });
+
   RequestQueue.stop();
 
   console.log(`\n======================================================`);

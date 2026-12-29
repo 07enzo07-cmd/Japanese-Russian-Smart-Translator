@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.3.2
+// @version      2.3.3
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.3.2';
+  const SCRIPT_VERSION = '2.3.3';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -1326,8 +1326,16 @@
             if (!isSingleCurrencyLabel && !isShortStatusLabel && !isWeekdayHeader) continue;
           }
 
-          if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) continue;
-          if (LanguageDetector.isCyrillicText(text)) continue;
+          if (LanguageDetector.isCyrillicText(text)) {
+            if (pageIsJapanese && !el.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) && !el.closest?.(this.OWN_SELECTOR)) {
+              el.setAttribute?.(`data-${CSS_PREFIX}cyrillic-copy`, '1');
+            }
+            if (!pageIsJapanese || !this.hasDirectJapaneseTextNode(el, pageIsJapanese)) {
+              continue;
+            }
+          } else if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) {
+            continue;
+          }
 
           count++;
           const id = this._nextId();
@@ -5585,6 +5593,8 @@
         [data-${CSS_PREFIX}replacement]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
         [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
         [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]) :is(span, strong, b, em, small, mark, a, label, p, h1, h2, h3, h4, h5, h6, div):not([data-${CSS_PREFIX}own]):not([class*="icon"]):not([class*="fa-"]),
+        [data-${CSS_PREFIX}cyrillic-copy="1"]:not([data-${CSS_PREFIX}mode="original"]),
+        [data-${CSS_PREFIX}cyrillic-copy="1"]:not([data-${CSS_PREFIX}mode="original"]) :is(span, strong, b, em, small, mark, a, label, p, h1, h2, h3, h4, h5, h6, div):not([data-${CSS_PREFIX}own]):not([class*="icon"]):not([class*="fa-"]),
         select:has(> option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"])),
         option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]),
         input[data-${CSS_PREFIX}orig-placeholder]:not([data-${CSS_PREFIX}mode="original"]),
@@ -6163,6 +6173,14 @@
           // WITHOUT mutating `option.textContent`, so Shopify/React/Vue variant scripts never fight or reset our translation!
           el.setAttribute?.('label', rendered);
           if (!useLabelOnly) el.textContent = rendered;
+          // Force WebKit (Safari macOS/iOS) to repaint the closed <select> button immediately when the selected option's label updates
+          if (useLabelOnly && el.selected) {
+            const parentSel = el.closest?.('select');
+            if (parentSel && typeof parentSel.selectedIndex === 'number' && parentSel.selectedIndex >= 0) {
+              const curIdx = parentSel.selectedIndex;
+              parentSel.selectedIndex = curIdx;
+            }
+          }
         }
       } else if (tag === 'OPTGROUP') {
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {

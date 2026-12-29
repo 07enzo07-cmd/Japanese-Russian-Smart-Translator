@@ -213,3 +213,9 @@
   - `resolveInstantSegments({ forceAll: true })` в `_fullScan`/`_targetedScan` + буфер видимости `+140 px` устранили рандомный пропуск кэшированных блоков у нижнего края экрана («Наличие и сроки отгрузки»).
   - Автопроверка обновлений ускорена с 24 ч до 4 ч, добавлена кнопка «🔄 Проверить обновление» (`force: true`) и оранжевый индикатор на FAB при CSP-обновлении.
 - **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` — PASS; `node tests/run_tests.js` — **86 из 86 PASS**.
+
+## 29 декабря 2026 — Версия 2.3.3 (Модальный баннер обновления при CSP, `data-jrt-cyrillic-copy` и перерисовка закрытого `<select>`)
+
+- **Обе ветки обновлены до `2.3.3`** ([Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js), [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js), `.txt`, оба `.meta.js`).
+- **Сделано:** крупный модальный баннер обновления по центру экрана (`UI.showUpdateBanner`, с отсрочкой на 24 ч) при CSP-блокировке `RemoteUpdater`; универсальный сброс CJK-разрядки (`data-jrt-cyrillic-copy="1"`) и сохранение перевода смешанных заголовков, куда JS сайта скопировал русский текст; мгновенная перерисовка закрытого `<select>` в Safari (`selectedIndex = curIdx`) и немедленный fallback на LLM при отказе GTX.
+- **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` — PASS; `node tests/run_tests.js` — **87 из 87 PASS**.

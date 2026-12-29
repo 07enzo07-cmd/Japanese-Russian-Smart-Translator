@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator — Azure Pilot
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.3.2
+// @version      2.3.3
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -40,7 +40,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.3.2';
+  const SCRIPT_VERSION = '2.3.3';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_pilot_';
@@ -1371,8 +1371,16 @@
             if (!isSingleCurrencyLabel && !isShortStatusLabel && !isWeekdayHeader) continue;
           }
 
-          if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) continue;
-          if (LanguageDetector.isCyrillicText(text)) continue;
+          if (LanguageDetector.isCyrillicText(text)) {
+            if (pageIsJapanese && !el.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) && !el.closest?.(this.OWN_SELECTOR)) {
+              el.setAttribute?.(`data-${CSS_PREFIX}cyrillic-copy`, '1');
+            }
+            if (!pageIsJapanese || !this.hasDirectJapaneseTextNode(el, pageIsJapanese)) {
+              continue;
+            }
+          } else if (!LanguageDetector.isJapaneseText(text, pageIsJapanese)) {
+            continue;
+          }
 
           count++;
           const id = this._nextId();
@@ -4790,6 +4798,8 @@
           const translatedNow = await this._runGtxEmergencyBatch();
           if (translatedNow > 0 && State.active) {
             setTimeout(() => this.process(), 120);
+          } else if (hasLlmKey && State.settings?.autoGeminiRefinement !== false) {
+            this.scheduleVisibleRefinement(150);
           } else if (!this._refineBusy && !this._refineTimer) {
             this._updateIdleStatus();
           }
@@ -5706,6 +5716,8 @@
         [data-${CSS_PREFIX}replacement]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
         [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]),
         [data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]):not([data-${CSS_PREFIX}layout-fallback]) :is(span, strong, b, em, small, mark, a, label, p, h1, h2, h3, h4, h5, h6, div):not([data-${CSS_PREFIX}own]):not([class*="icon"]):not([class*="fa-"]),
+        [data-${CSS_PREFIX}cyrillic-copy="1"]:not([data-${CSS_PREFIX}mode="original"]),
+        [data-${CSS_PREFIX}cyrillic-copy="1"]:not([data-${CSS_PREFIX}mode="original"]) :is(span, strong, b, em, small, mark, a, label, p, h1, h2, h3, h4, h5, h6, div):not([data-${CSS_PREFIX}own]):not([class*="icon"]):not([class*="fa-"]),
         select:has(> option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"])),
         option[data-${CSS_PREFIX}orig-text]:not([data-${CSS_PREFIX}mode="original"]),
         input[data-${CSS_PREFIX}orig-placeholder]:not([data-${CSS_PREFIX}mode="original"]),
@@ -6284,6 +6296,14 @@
           // WITHOUT mutating `option.textContent`, so Shopify/React/Vue variant scripts never fight or reset our translation!
           el.setAttribute?.('label', rendered);
           if (!useLabelOnly) el.textContent = rendered;
+          // Force WebKit (Safari macOS/iOS) to repaint the closed <select> button immediately when the selected option's label updates
+          if (useLabelOnly && el.selected) {
+            const parentSel = el.closest?.('select');
+            if (parentSel && typeof parentSel.selectedIndex === 'number' && parentSel.selectedIndex >= 0) {
+              const curIdx = parentSel.selectedIndex;
+              parentSel.selectedIndex = curIdx;
+            }
+          }
         }
       } else if (tag === 'OPTGROUP') {
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
@@ -8076,7 +8096,7 @@
       this._statusText.textContent = message;
     },
 
-    showUpdateNotice(version, url) {
+    showUpdateNotice(version, url, options = {}) {
       if (!this._panelEl) return;
       const link = this._panelEl.querySelector('#jrt-update-link');
       if (link) {
@@ -8089,6 +8109,54 @@
         this._statusDot.style.boxShadow = '0 0 0 3px rgba(245, 158, 11, 0.35)';
       }
       this.updateStatusBar(`Доступно обновление v${version} (нажмите ссылку вверху)`, 'normal');
+      if (!IS_NODE_TEST && this._shadow && options.showModal !== false) {
+        this.showUpdateBanner(version, url);
+      }
+    },
+
+    async showUpdateBanner(version, url) {
+      if (!this._shadow || this._shadow.querySelector('#jrt-update-modal')) return;
+      try {
+        const dismissed = await GM.getValue(STORAGE_PREFIX + 'update_banner_dismissed', null);
+        if (dismissed && dismissed.version === version && Date.now() < (dismissed.until || 0)) {
+          return;
+        }
+      } catch {}
+      const modal = document.createElement('div');
+      modal.id = 'jrt-update-modal';
+      modal.setAttribute('data-jrt-own', '1');
+      modal.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,0.58);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:18px;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;';
+      modal.innerHTML = `
+        <div style="background:#ffffff;color:#0f172a;border-radius:16px;max-width:390px;width:100%;padding:22px 20px;box-shadow:0 20px 50px rgba(0,0,0,0.32);text-align:center;">
+          <div style="font-size:32px;line-height:1;margin-bottom:10px;">🚀</div>
+          <div style="font-size:18px;font-weight:700;margin-bottom:8px;">Доступно обновление переводчика</div>
+          <div style="font-size:14px;color:#475569;line-height:1.45;margin-bottom:18px;">
+            У вас установлена версия <b>v${SCRIPT_VERSION}</b>, а на GitHub уже вышла <b>v${version}</b>.<br>
+            Нажмите кнопку ниже — обновление займёт 5 секунд, все API-ключи и настройки сохранятся.
+          </div>
+          <a id="jrt-modal-update-go" href="${url}" target="_blank" rel="noopener noreferrer"
+             style="display:block;width:100%;box-sizing:border-box;padding:13px 16px;border-radius:12px;background:#2563eb;color:#ffffff;font-size:15px;font-weight:700;text-decoration:none;margin-bottom:10px;">
+            ⬇️ Обновить до v${version}
+          </a>
+          <button id="jrt-modal-update-later" type="button"
+                  style="width:100%;padding:10px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#f8fafc;color:#475569;font-size:13px;font-weight:600;cursor:pointer;">
+            Напомнить позже (через 24 ч)
+          </button>
+        </div>
+      `;
+      modal.querySelector('#jrt-modal-update-go')?.addEventListener('click', () => {
+        modal.remove();
+      });
+      modal.querySelector('#jrt-modal-update-later')?.addEventListener('click', async () => {
+        modal.remove();
+        try {
+          await GM.setValue(STORAGE_PREFIX + 'update_banner_dismissed', { version, until: Date.now() + 86400000 });
+        } catch {}
+      });
+      modal.addEventListener('click', e => {
+        if (e.target === modal) modal.remove();
+      });
+      this._shadow.appendChild(modal);
     },
 
     updateState() {
