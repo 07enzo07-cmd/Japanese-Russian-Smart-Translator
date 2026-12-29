@@ -236,3 +236,10 @@
 - **Универсальные фиксы по живому прогону в Safari:** фикс ложных `DIV:height` fallback на высоких `height: auto; overflow: hidden` секциях (`kakaku.com`: 223 → 0 на видимом экране), поддержка блочных карточек-ссылок `<a>` и `float: left` каталогов (`sameRow` в `siblingGuards`), пропуск скрытых CSS-спрайтов (`spriteCollected: 0`).
 - **Живая проверка в macOS Safari:** `tansu-gen.jp/products/65010004` (заголовки без CJK-разрядки, `<option label>` без мерцания), `kakaku.com` (239/239 видимых за ≤7 с, `visFallback: 0`, `spriteCollected: 0`), `news.web.nhk` (42/42 видимых на холодном кэше за ~8 с, `ls: normal`).
 - **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` (Stage 1–13) — PASS; `node tests/run_tests.js` (T01–T89) — **89 из 89 PASS**.
+
+## 29 декабря 2026 — Версия 2.4.2 (Фикс блокировки `100 из 100`, 12 пулов квот с Gemma 4 / Gemma 3, откат счётчика при 429 и честный статус паузы)
+
+- **Обе ветки обновлены до `2.4.2`** ([Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js), [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js), `.txt`, оба `.meta.js`).
+- **Разбор `логи4.rtf` (`yodobashi.com`):** скрипт замирал в статусе «Готов к переводу» из-за искусственного лимита `dayCalls: 100` на Groq (раздутого 17 повторными `429` OTPM у `qwen/qwen3.8-27b`) + суточных блокировок у 3 моделей Gemini.
+- **Исправлено:** пул Google расширен до 9 моделей (`gemini-3.5-flash-lite`, `3.1-flash-lite`, `2.5-flash-lite`, `3.8-flash`, `3.6-flash`, `2.5-flash`, `gemma-4-26b-a4b-it`, `gemma-4-31b-it`, `gemma-3-27b-it`) + 3 модели Groq = **12 независимых бесплатных пулов**; `dayCalls` Groq поднят до `950`, Gemma — до `14000`; ошибочные запросы (`429`/`503`/`404`) откатывают `dayCalls`/`dayTokens`; Qwen ограничен `≤ 6` эл. и `max_tokens ≤ 420`; статус панели честно показывает `paused` при исчерпании провайдеров.
+- **Проверки:** живой прогон в Safari (`search.rakuten.co.jp/search/mall/ソファ/`: 13/13 видимых, `visFallbacks: 0`, `ls: normal`), `cmp -s` — OK, `node --check` — OK, `tests/azure_pilot.cjs` (Stage 1–14) — PASS, `tests/run_tests.js` — **89 из 89 PASS**.

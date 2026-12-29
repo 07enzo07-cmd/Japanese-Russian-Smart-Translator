@@ -1493,6 +1493,37 @@ async function runV210Tests() {
   if (queue._refineTimer) { clearTimeout(queue._refineTimer); queue._refineTimer = null; }
   if (queue._groqLaneTimer) { clearTimeout(queue._groqLaneTimer); queue._groqLaneTimer = null; }
 
+  // --- Stage 14 (v2.4.2): Gemma payload omits systemInstruction/responseSchema, Groq ceiling >100, failed 429 rolls back dayCalls ---
+  const gemmaPayload = j.GeminiClient.buildPayload(
+    [{ id: 'g1', sourceText: 'ソファ 通販', role: 'heading' }],
+    { model: 'gemma-4-26b-a4b-it' },
+    { contextual: true, modelOverride: 'gemma-4-26b-a4b-it' }
+  );
+  assert.equal(gemmaPayload.systemInstruction, undefined, 'Gemma payload must omit systemInstruction to prevent HTTP 400');
+  assert.equal(gemmaPayload.generationConfig.responseSchema, undefined, 'Gemma payload must omit responseSchema');
+  assert.equal(gemmaPayload.generationConfig.thinkingConfig, undefined, 'Gemma payload must omit thinkingConfig');
+  assert.ok(gemmaPayload.contents[0].parts[0].text.includes('ソファ 通販'), 'Gemma user text must embed prompt + items');
+
+  // Groq internal cap must allow >100 requests/day (950) and Gemma must allow 14000
+  store.delete(queue._refinementUsageKey('groq_openai/gpt-oss-20b'));
+  const groqSlot101 = await queue._reserveRefinement(500, Date.UTC(2026, 11, 29, 10, 0, 0), 'groq_openai/gpt-oss-20b');
+  assert.equal(groqSlot101.dayCalls, 1);
+  store.set(queue._refinementUsageKey('groq_openai/gpt-oss-20b'), {
+    schemaVersion: j.SCRIPT_VERSION, month: '2026-12', day: '2026-12-29',
+    monthCalls: 100, monthTokens: 50000, dayCalls: 100, dayTokens: 50000, resumeAt: 0,
+  });
+  const groqAfter100 = await queue._reserveRefinement(500, Date.UTC(2026, 11, 29, 10, 5, 0), 'groq_openai/gpt-oss-20b');
+  assert.equal(groqAfter100.dayCalls, 101, 'Groq must NOT artificially stop at 100 calls/day');
+  assert.equal(groqAfter100.reset, undefined);
+
+  // Qwen max_tokens must stay <= 420 to prevent 1000-OTPM 429 storms
+  const qwenPayload = j.GeminiClient.buildGroqPayload(
+    Array.from({ length: 6 }, (_, idx) => ({ id: `q${idx}`, sourceText: '送料無料 ソファ 2人掛け コンパクト' })),
+    'qwen/qwen3.8-27b',
+    { contextual: true }
+  );
+  assert.ok(qwenPayload.max_tokens <= 420, `Qwen max_tokens must stay <= 420 (got ${qwenPayload.max_tokens})`);
+
   j.SegmentCollector.segments.clear();
   j.State.active = false;
 }

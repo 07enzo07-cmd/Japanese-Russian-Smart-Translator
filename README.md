@@ -1,12 +1,12 @@
-# JP-RU — Japanese → Russian Smart Translator (`v2.4.1`)
+# JP-RU — Japanese → Russian Smart Translator (`v2.4.2`)
 
 Быстрый, адаптивный к вёрстке и контекстный переводчик японских сайтов (JP → RU) для **Safari (macOS и iOS/iPhone)** через расширение **Userscripts** (а также Tampermonkey / Violentmonkey). Работает на любых японских доменах (`@match *://*/*`) полностью **бесплатно, без привязки банковских карт, без обязательного Azure и без доменных костылей**.
 
-## Как устроен перевод (`v2.4.1`)
+## Как устроен перевод (`v2.4.2`)
 
 1. **Мгновенный локальный слой (0 мс, 0 API):** универсальный словарь (навигация, e-commerce, аренда, цены, даты, японские эры, маршруты, дни недели) + двухтировый междоменный кэш в памяти Userscripts (`dynamic` 30 дн. и `template` 90 дн.).
-2. **Параллельный двухпоточный чистый нейроперевод (`Dual-Lane Pure-Neural Groq + Gemini`):**
-   - **Основная сборка для Safari (рекомендуется):** [azure-safari-pilot/Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js) — переводит видимый экран **сразу напрямую нейросетями без корявых машинных черновиков GTX** по двум параллельным дорожкам на непересекающихся фрагментах: быстрая дорожка **GroqCloud** (`openai/gpt-oss-20b` → `openai/gpt-oss-120b` → `qwen/qwen3.8-27b`, ~0.4–0.6 с) + контекстная дорожка **Google Gemini** (`gemini-3.5-flash-lite` → `gemini-2.5-flash-lite` → `gemini-3.6-flash`). Шесть независимых бесплатных пулов квот с автоматической ротацией при `429`/`503`. Google GTX и Azure Translator оставлены только как опциональный резерв в `<details>`.
+2. **Параллельный двухпоточный чистый нейроперевод (`Dual-Lane Pure-Neural Groq + Gemini/Gemma`, 12 пулов квот):**
+   - **Основная сборка для Safari (рекомендуется):** [azure-safari-pilot/Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js) — переводит видимый экран **сразу напрямую нейросетями без корявых машинных черновиков GTX** по двум параллельным дорожкам на непересекающихся фрагментах: быстрая дорожка **GroqCloud** (`openai/gpt-oss-20b` → `openai/gpt-oss-120b` → `qwen/qwen3.8-27b`) + контекстная дорожка **Google Gemini / Gemma** (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-2.5-flash-lite` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-2.5-flash` → `gemma-4-26b-a4b-it` → `gemma-4-31b-it` → `gemma-3-27b-it`). Двенадцать независимых бесплатных пулов квот с автоматической ротацией при `429`/`503` (ошибочные запросы не списывают суточный лимит). Google GTX и Azure Translator оставлены только как опциональный резерв в `<details>`.
    - **Классическая сборка:** [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js) (+ идентичная копия [Japanese-Russian-Smart-Translator.txt](Japanese-Russian-Smart-Translator.txt) для iOS).
    - Обе сборки используют **идентичные побайтово** универсальные модули (`LanguageDetector`, `PageProfileDetector`, `SegmentCollector`, `VisibilityScheduler`, `Glossary`, `Renderer`, `LayoutSafety`).
 3. **Контекстное нейросетевое качество (Gemini + GroqCloud):**
