@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.3.0
+// @version      2.3.1
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.3.0';
+  const SCRIPT_VERSION = '2.3.1';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -1396,10 +1396,33 @@
 
         const displayMode = typeof State !== 'undefined' ? State.settings?.displayMode : null;
         if (seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) ||
+            seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-label`) ||
             seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-placeholder`) ||
             seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-value`) ||
             seg.element.hasAttribute?.(`data-${CSS_PREFIX}layout-fallback`)) {
+          const elTag = (seg.element.tagName || '').toUpperCase();
           if (displayMode !== 'original' &&
+              (seg.renderMode === 'option' || elTag === 'OPTION' || elTag === 'OPTGROUP') &&
+              seg.state === 'translated') {
+            const liveOpt = elTag === 'OPTGROUP'
+              ? (seg.element.getAttribute?.('label') || '').trim()
+              : (seg.element.textContent || '').replace(/\s+/g, ' ').trim();
+            const hasJpOpt = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveOpt);
+            if (liveOpt && liveOpt !== seg.translation && hasJpOpt &&
+                (!seg.translation || !seg.translation.includes(liveOpt))) {
+              seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-text`);
+              seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-label`);
+              seg.element.removeAttribute?.(`data-${CSS_PREFIX}state`);
+              seg.state = 'discovered';
+              seg.sourceText = liveOpt;
+              seg.autoRefined = false;
+              seg.refinementRetry = null;
+              seg.translation = null;
+              seg.resolvedVia = null;
+              seg.retries = 0;
+              staleIds.push(id);
+            }
+          } else if (displayMode !== 'original' &&
               seg.renderMode === 'replace' &&
               seg.state === 'translated' &&
               seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) &&
@@ -1510,10 +1533,16 @@
       }
 
       if (isOption) {
-        // Options inside a visible <select> must be translated right away so native iOS/macOS pickers open in Russian!
+        // Options inside a visible <select> in main content must be translated right away so native iOS/macOS pickers open in Russian.
+        // Closed category dropdowns inside <header>/<nav> translate only their selected option up front (and all options on hover/focus/click) so they don't starve product controls.
         if (rect.bottom >= -20 && rect.top <= vh + 40) {
           const parentSelect = el.closest?.('select');
-          if (!parentSelect || !parentSelect.options || parentSelect.options.length <= 40) {
+          const inHeaderNav = Boolean(parentSelect?.closest?.('header,nav,[role="navigation"],[role="banner"]'));
+          const isHotSelect = Boolean(parentSelect?.hasAttribute?.('data-jrt-select-hot') || parentSelect?.matches?.(':focus'));
+          if (inHeaderNav && !isHotSelect && tag === 'OPTION' && !el.selected) {
+            return 'prefetch';
+          }
+          if (!parentSelect || !parentSelect.options || parentSelect.options.length <= 40 || isHotSelect) {
             return 'visible';
           }
           return 'prefetch';
@@ -1690,6 +1719,7 @@
         const target = event.target;
         const selectEl = target.closest?.('select');
         if (selectEl) {
+          selectEl.setAttribute?.('data-jrt-select-hot', '1');
           this._pendingDirtyRoots.add(selectEl);
         }
         const menu = target.closest?.('nav,[role="navigation"],[role="menu"],[role="tablist"],[aria-expanded],details,[class*="menu"],[class*="filter"],[class*="accordion"],[class*="dropdown"]');
@@ -6082,15 +6112,24 @@
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-text`)) {
           el.setAttribute(`data-${CSS_PREFIX}orig-text`, segment.sourceText);
         }
+        const hasLabelAttr = el.hasAttribute?.('label');
+        if (hasLabelAttr && !el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
+          el.setAttribute(`data-${CSS_PREFIX}orig-label`, el.getAttribute('label') || segment.sourceText);
+        }
         const orig = el.getAttribute(`data-${CSS_PREFIX}orig-text`) || segment.sourceText;
+        let rendered;
         if (displayMode === 'original') {
-          el.textContent = orig;
+          rendered = orig;
         } else if (displayMode === 'translation') {
-          el.textContent = segment.translation;
+          rendered = segment.translation;
         } else {
-          el.textContent = segment.translation.includes(orig)
+          rendered = segment.translation.includes(orig)
             ? segment.translation
             : `${segment.translation} (${orig})`;
+        }
+        el.textContent = rendered;
+        if (hasLabelAttr) {
+          el.setAttribute('label', displayMode === 'original' ? (el.getAttribute(`data-${CSS_PREFIX}orig-label`) || orig) : rendered);
         }
       } else if (tag === 'OPTGROUP') {
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
@@ -6229,7 +6268,7 @@
       if (!text || typeof text !== 'string') return text;
       return text
         .replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥')
-        .replace(/\(\s*(?:включая налог[аи]?|с уч[её]том налог[ао]в?)\s*\)/giu, '(с нал.)')
+        .replace(/\(\s*(?:включая налог[аи]?|с уч[её]том налог[ао]в?|с налогом|вкл\.?\s*налог)\s*\)/giu, '(с нал.)')
         .replace(/(?<![\p{L}\d])Бесплатная доставка(?![\p{L}\d])/gu, 'Дост. 0 ¥')
         .replace(/(?<![\p{L}\d])бесплатная доставка(?![\p{L}\d])/gu, 'дост. 0 ¥');
     },

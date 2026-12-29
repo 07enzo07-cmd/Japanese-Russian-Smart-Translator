@@ -194,3 +194,12 @@
 - **Универсальные исправления по телеметрии и скриншоту `tansu-gen.jp`:** перевод `<option>`/`<optgroup>` внутри видимых `<select>` (≤ 40 пунктов) сразу в первой волне; пропуск `1×1 px` `sr-only` спанов; восстановление при частичной SPA-перезаписи со смесью JP+RU (`data-jrt-hidden-child="1"` + `detectStale`); компактные узкие `<label>` (`数量` → «Кол-во») и сжатие `(включая налоги)` / `Бесплатная доставка` в каскаде подгонки.
 - **Проверки:** `cmp -s` (`.user.js` ↔ `.txt` и Safari Userscripts) — OK; `node --check` — OK; `node tests/azure_pilot.cjs` (включая Stage 10 паритет и Stage 11 Zero-Azure Dual-Engine) — PASS; `node tests/run_tests.js` — **84 из 84 PASS**.
 - **Открыто:** живая проверка автообновления `2.2.0 → 2.3.0` на iPhone Safari и визуальная проверка на `tansu-gen.jp` / `iosys.co.jp`.
+
+## 29 декабря 2026 — Версия 2.3.1 (Zero-Azure Hybrid: бесплатный GTX первым слоем, 3-модельный пул Groq и фикс перезаписи `<option>`)
+
+- **Обе ветки обновлены до `2.3.1`** ([Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js), [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js), идентичная [Japanese-Russian-Smart-Translator.txt](Japanese-Russian-Smart-Translator.txt), оба `.meta.js`).
+- **Что исправлено по живому логу Mac Safari (`tansu-gen.jp`):**
+  - Включён бесплатный безключевой **Google GTX** как быстрый первый проход в режиме без Azure (`preprocessForNmt`, автоделение батча при несовпадении строк, события `gtx_ok`/`gtx_failed`) — экран и списки не замирают при `503` Gemini + `429` Groq.
+  - Вместо `qwen/qwen3.8-27b` (`1000 OTPM`, ловил `429` за 16 сек) введена **3-модельная ротация Groq** (`openai/gpt-oss-120b` → `openai/gpt-oss-20b` → `qwen/qwen3.8-27b`) с независимыми счётчиками GM, пер-модельным `_groqModelCooldowns` и пропорциональным `max_tokens`; пауза на `503` Gemini снижена до `5 с`; короткие `<option>` после GTX не сжигают токены LLM; закрытые `<select>` в `<header>`/`<nav>` не воруют приоритет у карточки товара.
+  - В `SegmentCollector.detectStale` добавлено отслеживание живой SPA-перезаписи `<option>`/`<optgroup>` (`renderMode === 'option'`), в `Renderer._toCompactCurrency` добавлено `(с налогом)` → `(с нал.)`.
+- **Проверки:** `cmp -s` (`.user.js` ↔ `.txt` и Safari Userscripts) — OK; `node --check` — OK; `node tests/azure_pilot.cjs` (включая Stage 10–12) — PASS; `node tests/run_tests.js` — **85 из 85 PASS**.

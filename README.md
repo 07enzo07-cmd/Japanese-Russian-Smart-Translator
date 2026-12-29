@@ -1,12 +1,12 @@
-# Japanese → Russian Smart Translator (`v2.3.0`)
+# Japanese → Russian Smart Translator (`v2.3.1`)
 
 Быстрый, адаптивный к вёрстке и контекстный переводчик японских сайтов (JP → RU) для **Safari (macOS и iOS/iPhone)** через расширение **Userscripts** (а также Tampermonkey / Violentmonkey). Работает на любых японских доменах (`@match *://*/*`) полностью **бесплатно, без привязки банковских карт, без обязательного Azure и без доменных костылей**.
 
-## Как устроен перевод (`v2.3.0`)
+## Как устроен перевод (`v2.3.1`)
 
 1. **Мгновенный локальный слой (0 мс, 0 API):** универсальный словарь (навигация, e-commerce, аренда, цены, даты, японские эры, маршруты, дни недели) + двухтировый междоменный кэш в памяти Userscripts (`dynamic` 30 дн. и `template` 90 дн.).
-2. **Быстрый бесплатный Zero-Azure Dual-Engine (`Gemini + Groq LPU`, ~0.4–1.2 с):**
-   - **Основная сборка для Safari (рекомендуется):** [azure-safari-pilot/Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js) — Zero-Azure по умолчанию (`useFastNmt: false`): при паузе RPM у Gemini следующий пакет сразу подхватывает GroqCloud (`qwen/qwen3.8-27b`, 400–600 мс на iPhone), без 5-секундных простоев; при недоступности обоих LLM работает безключевой аварийный резерв Google GTX; Azure Translator оставлен как опциональный модуль в `<details>`.
+2. **Бесплатный быстрый первый проход + 3-модельный нейросетевой слой (`Zero-Azure Hybrid`):**
+   - **Основная сборка для Safari (рекомендуется):** [azure-safari-pilot/Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js) — в режиме без Azure мгновенно переводит видимый экран и выпадающие списки через безключевой **Google GTX** (с препроцессингом японских сумм и терминов), а поверх запускает контекстное уточнение через **Gemini + 3 независимые модели Groq (`openai/gpt-oss-120b` → `openai/gpt-oss-20b` → `qwen/qwen3.8-27b`)** с авторотацией при `429`/`503`; при недоступности GTX работает напрямую через LLM. Azure Translator оставлен как опциональный модуль в `<details>`.
    - **Классическая сборка:** [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js) (+ идентичная копия [Japanese-Russian-Smart-Translator.txt](Japanese-Russian-Smart-Translator.txt) для iOS).
    - Обе сборки используют **идентичные побайтово** универсальные модули (`LanguageDetector`, `PageProfileDetector`, `SegmentCollector`, `VisibilityScheduler`, `Glossary`, `Renderer`, `LayoutSafety`).
 3. **Контекстное нейросетевое качество (Gemini ↔ GroqCloud):**
@@ -31,12 +31,12 @@
 ## Проверка и документация
 
 ```bash
-node tests/run_tests.js      # 84/84 регрессионных теста (ядро, вёрстка, LLM, DOM, RemoteUpdater)
-node tests/azure_pilot.cjs   # Тесты Zero-Azure Dual-Engine, failover, контекстных пакетов и паритета модулей
+node tests/run_tests.js      # 85/85 регрессионных теста (ядро, вёрстка, LLM, DOM, RemoteUpdater)
+node tests/azure_pilot.cjs   # Тесты Zero-Azure Hybrid, 3-модельной ротации Groq, контекстных пакетов и паритета модулей
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — актуальная архитектура и модули
-- [CHANGELOG.md](CHANGELOG.md) — полная история изменений (`1.0.0` → `2.3.0`)
+- [CHANGELOG.md](CHANGELOG.md) — полная история изменений (`1.0.0` → `2.3.1`)
 - [DECISIONS.md](DECISIONS.md) — технические решения и компромиссы
 - [PROGRESS.md](PROGRESS.md) — статус проверок и этапов
 - [QUALITY-BENCHMARK.md](QUALITY-BENCHMARK.md) — эталонный корпус и протокол приёмки качества

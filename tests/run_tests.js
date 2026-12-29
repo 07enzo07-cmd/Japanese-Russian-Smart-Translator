@@ -2768,6 +2768,55 @@ async function runSuite() {
     assert.ok(c2.includes('Дост. 0 ¥') && c2.includes('(с нал.)'), 'level-2 compact currency must shorten free shipping: ' + c2);
   });
 
+  await test('T85: (v2.3.1) Live SPA <option> overwrite recovery in detectStale, header <select> prefetch throttling & "(с налогом)" compacting', async () => {
+    // 1. Header <select> keeps unselected <option> as 'prefetch' until hovered/focused (data-jrt-select-hot), while selected stays 'visible'
+    const zeroRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });
+    let headerHot = false;
+    const headerSelect = {
+      tagName: 'SELECT', hidden: false, options: { length: 15 },
+      getAttribute: () => null,
+      hasAttribute: k => (k === 'data-jrt-select-hot' ? headerHot : false),
+      matches: () => false,
+      closest: sel => (/header/i.test(sel) ? { tagName: 'HEADER' } : null),
+      getBoundingClientRect: () => ({ top: 20, bottom: 56, left: 100, right: 260, width: 160, height: 36 }),
+    };
+    const selOpt = { tagName: 'OPTION', selected: true, closest: sel => (sel === 'select' ? headerSelect : null), getBoundingClientRect: zeroRect };
+    const unselOpt = { tagName: 'OPTION', selected: false, closest: sel => (sel === 'select' ? headerSelect : null), getBoundingClientRect: zeroRect };
+    assert.strictEqual(VisibilityScheduler.classifyElementPriority(selOpt), 'visible', 'selected <option> in header must stay visible');
+    assert.strictEqual(VisibilityScheduler.classifyElementPriority(unselOpt), 'prefetch', 'unselected <option> in closed header <select> must be prefetch');
+    headerHot = true;
+    assert.strictEqual(VisibilityScheduler.classifyElementPriority(unselOpt), 'visible', 'hot/hovered header <select> must promote options to visible');
+
+    // 2. When site JS overwrites a translated <option> back to Japanese (e.g., variant size click), detectStale catches renderMode='option' and re-queues it
+    SegmentCollector.segments.clear();
+    State.detection = { isJapanese: true };
+    State.settings = { ...JRT.DEFAULT_SETTINGS, displayMode: 'translation' };
+    const optAttrs = new Map([['data-jrt-state', 'translated'], ['data-jrt-orig-text', 'スノーグレー【在庫有】']]);
+    const liveOpt = {
+      nodeType: 1, tagName: 'OPTION', isConnected: true, children: [], childNodes: [],
+      textContent: 'スノーグレー【予約】',
+      getAttribute: k => (optAttrs.has(k) ? optAttrs.get(k) : null),
+      setAttribute: (k, v) => optAttrs.set(k, String(v)),
+      removeAttribute: k => optAttrs.delete(k),
+      hasAttribute: k => optAttrs.has(k),
+      matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+    };
+    SegmentCollector.segments.set('optStale1', {
+      id: 'optStale1', element: liveOpt, role: 'option', renderMode: 'option',
+      sourceText: 'スノーグレー【在庫有】',
+      translation: 'Снежно-серый [В наличии]',
+      state: 'translated',
+    });
+    const stale = SegmentCollector.detectStale();
+    assert.deepStrictEqual(stale, ['optStale1'], 'site overwrite of translated <option> must be caught by detectStale');
+    assert.strictEqual(SegmentCollector.segments.get('optStale1').state, 'discovered');
+    assert.strictEqual(SegmentCollector.segments.get('optStale1').sourceText, 'スノーグレー【予約】');
+
+    // 3. "(с налогом)" compacts to "(с нал.)"
+    const compact = Renderer._toCompactCurrency('Бесплатная доставка 8 999 иен (с налогом)');
+    assert.ok(compact.includes('Дост. 0 ¥') && compact.includes('8 999 ¥') && compact.includes('(с нал.)'), compact);
+  });
+
   RequestQueue.stop();
 
   console.log(`\n======================================================`);

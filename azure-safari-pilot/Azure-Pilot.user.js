@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator — Azure Pilot
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.3.0
+// @version      2.3.1
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -40,7 +40,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.3.0';
+  const SCRIPT_VERSION = '2.3.1';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_pilot_';
@@ -1441,10 +1441,33 @@
 
         const displayMode = typeof State !== 'undefined' ? State.settings?.displayMode : null;
         if (seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) ||
+            seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-label`) ||
             seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-placeholder`) ||
             seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-value`) ||
             seg.element.hasAttribute?.(`data-${CSS_PREFIX}layout-fallback`)) {
+          const elTag = (seg.element.tagName || '').toUpperCase();
           if (displayMode !== 'original' &&
+              (seg.renderMode === 'option' || elTag === 'OPTION' || elTag === 'OPTGROUP') &&
+              seg.state === 'translated') {
+            const liveOpt = elTag === 'OPTGROUP'
+              ? (seg.element.getAttribute?.('label') || '').trim()
+              : (seg.element.textContent || '').replace(/\s+/g, ' ').trim();
+            const hasJpOpt = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveOpt);
+            if (liveOpt && liveOpt !== seg.translation && hasJpOpt &&
+                (!seg.translation || !seg.translation.includes(liveOpt))) {
+              seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-text`);
+              seg.element.removeAttribute?.(`data-${CSS_PREFIX}orig-label`);
+              seg.element.removeAttribute?.(`data-${CSS_PREFIX}state`);
+              seg.state = 'discovered';
+              seg.sourceText = liveOpt;
+              seg.autoRefined = false;
+              seg.refinementRetry = null;
+              seg.translation = null;
+              seg.resolvedVia = null;
+              seg.retries = 0;
+              staleIds.push(id);
+            }
+          } else if (displayMode !== 'original' &&
               seg.renderMode === 'replace' &&
               seg.state === 'translated' &&
               seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) &&
@@ -1555,10 +1578,16 @@
       }
 
       if (isOption) {
-        // Options inside a visible <select> must be translated right away so native iOS/macOS pickers open in Russian!
+        // Options inside a visible <select> in main content must be translated right away so native iOS/macOS pickers open in Russian.
+        // Closed category dropdowns inside <header>/<nav> translate only their selected option up front (and all options on hover/focus/click) so they don't starve product controls.
         if (rect.bottom >= -20 && rect.top <= vh + 40) {
           const parentSelect = el.closest?.('select');
-          if (!parentSelect || !parentSelect.options || parentSelect.options.length <= 40) {
+          const inHeaderNav = Boolean(parentSelect?.closest?.('header,nav,[role="navigation"],[role="banner"]'));
+          const isHotSelect = Boolean(parentSelect?.hasAttribute?.('data-jrt-select-hot') || parentSelect?.matches?.(':focus'));
+          if (inHeaderNav && !isHotSelect && tag === 'OPTION' && !el.selected) {
+            return 'prefetch';
+          }
+          if (!parentSelect || !parentSelect.options || parentSelect.options.length <= 40 || isHotSelect) {
             return 'visible';
           }
           return 'prefetch';
@@ -1735,6 +1764,7 @@
         const target = event.target;
         const selectEl = target.closest?.('select');
         if (selectEl) {
+          selectEl.setAttribute?.('data-jrt-select-hot', '1');
           this._pendingDirtyRoots.add(selectEl);
         }
         const menu = target.closest?.('nav,[role="navigation"],[role="menu"],[role="tablist"],[aria-expanded],details,[class*="menu"],[class*="filter"],[class*="accordion"],[class*="dropdown"]');
@@ -3178,17 +3208,54 @@
     MAX_BATCH_CHARS: 2400,
     MAX_SINGLE_TEXT_CHARS: 9500,
     _gtxPausedUntil: 0,
+    _gtxLastReqAt: 0,
+
+    isGtxAvailable() {
+      if (IS_NODE_TEST && !globalThis.__JRT_TEST_GTX) return false;
+      return hasGMxhr && Date.now() >= this._gtxPausedUntil;
+    },
+
+    preprocessForNmt(jaText) {
+      if (!jaText) return '';
+      let s = String(jaText).replace(/[\r\n]+/g, ' ').trim();
+      s = s.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+      s = s.replace(/(\d+(?:\.\d+)?)億(?:\s*(\d+(?:\.\d+)?)万)?(\d[\d,]*)?円/g, (_, oku, man, rem) => {
+        const v = Math.round(
+          parseFloat(oku) * 100000000 +
+          (man ? parseFloat(man) * 10000 : 0) +
+          (rem ? parseInt(rem.replace(/,/g, ''), 10) : 0)
+        );
+        return `${v.toLocaleString('ru-RU').replace(/\u00A0/g, ' ')} иен`;
+      });
+      s = s.replace(/(\d+(?:\.\d+)?)万(\d[\d,]*)?円/g, (_, man, rem) => {
+        const v = Math.round(parseFloat(man) * 10000 + (rem ? parseInt(rem.replace(/,/g, ''), 10) : 0));
+        return `${v.toLocaleString('ru-RU').replace(/\u00A0/g, ' ')} иен`;
+      });
+      s = s.replace(/敷金/g, 'возвратный залог')
+           .replace(/礼金/g, 'невозвратный взнос')
+           .replace(/保証金/g, 'гарантийный депозит')
+           .replace(/敷引/g, 'удержание из депозита')
+           .replace(/仲介手数料/g, 'комиссия агенту');
+      return s;
+    },
 
     async getAzureKey() {
       const savedKey = await GM.getValue(AZURE_KEY_STORAGE, '');
       return savedKey || AZURE_PERSONAL_KEY.trim();
     },
 
-    async translateBatchGtx(segments) {
-      if (!hasGMxhr || Date.now() < this._gtxPausedUntil || !Array.isArray(segments) || !segments.length) {
+    async translateBatchGtx(segments, depth = 0) {
+      if (!this.isGtxAvailable() || !Array.isArray(segments) || !segments.length) {
         return { values: null, blocked: true };
       }
-      const lines = segments.map(s => String(s.sourceText || '').replace(/[\r\n]+/g, ' ').trim());
+      const lines = segments.map(s => this.preprocessForNmt(s.sourceText));
+      const sourceChars = lines.reduce((sum, l) => sum + l.length, 0);
+      const since = Date.now() - this._gtxLastReqAt;
+      if (!IS_NODE_TEST && this._gtxLastReqAt > 0 && since < 250) {
+        await new Promise(r => setTimeout(r, 250 - since));
+      }
+      this._gtxLastReqAt = Date.now();
+      const start = Date.now();
       try {
         const resp = await new Promise((resolve, reject) => GM.xmlHttpRequest({
           method: 'POST',
@@ -3201,18 +3268,31 @@
           onerror: () => reject(Error('GTX network error')),
           ontimeout: () => reject(Error('GTX timeout')),
         }));
+        const latencyMs = Date.now() - start;
         if (resp.status !== 200) {
           this._gtxPausedUntil = Date.now() + (resp.status === 429 ? 120000 : 30000);
-          return { values: null, blocked: resp.status === 403 };
+          Telemetry.logEvent('gtx_failed', { status: resp.status, latencyMs, count: segments.length });
+          return { values: null, blocked: resp.status === 403, status: resp.status };
         }
         const data = JSON.parse(resp.responseText || 'null');
         if (!Array.isArray(data) || !Array.isArray(data[0])) return { values: null };
         const joined = data[0].map(p => (Array.isArray(p) ? (p[0] || '') : '')).join('');
         const out = joined.split('\n').map(s => s.trim());
-        if (out.length !== segments.length || out.some(v => !v)) return { values: null };
-        return { values: out };
+        if (out.length !== segments.length) {
+          if (segments.length > 1 && depth < 1) {
+            const mid = Math.ceil(segments.length / 2);
+            const left = await this.translateBatchGtx(segments.slice(0, mid), depth + 1);
+            const right = await this.translateBatchGtx(segments.slice(mid), depth + 1);
+            if (left.values && right.values) return { values: [...left.values, ...right.values] };
+          }
+          Telemetry.logEvent('gtx_line_mismatch', { expected: segments.length, got: out.length });
+          return { values: null };
+        }
+        Telemetry.logEvent('gtx_ok', { count: segments.length, chars: sourceChars, latencyMs });
+        return { values: out.map(v => v || null) };
       } catch {
         this._gtxPausedUntil = Date.now() + 60000;
+        Telemetry.logEvent('gtx_failed', { status: 0, latencyMs: Date.now() - start, count: segments.length });
         return { values: null };
       }
     },
@@ -3447,11 +3527,21 @@
         items,
       });
 
-      const rawEstimated = Math.ceil(256 + items.length * 18 + items.reduce((n, item) => n + item.text.length, 0) * 1.45);
-      const baseFloor = /^openai\/gpt-oss-/i.test(cleanModel) ? 2048 : 768;
-      let maxTokens = Math.min(4096, Math.max(baseFloor, rawEstimated));
+      const totalChars = items.reduce((n, item) => n + item.text.length, 0);
+      let maxTokens;
+      if (/^qwen\//i.test(cleanModel)) {
+        // Qwen free tier has a strict 1000 OTPM cap — keep max_tokens tightly proportional to batch size so small batches never reserve 700+ tokens and trigger HTTP 429!
+        const est = Math.ceil(90 + items.length * 16 + totalChars * 1.4);
+        maxTokens = Math.min(720, Math.max(140, est));
+      } else if (/^openai\/gpt-oss-/i.test(cleanModel)) {
+        const est = Math.ceil(220 + items.length * 22 + totalChars * 1.8);
+        maxTokens = Math.min(2048, Math.max(384, est));
+      } else {
+        const est = Math.ceil(180 + items.length * 18 + totalChars * 1.5);
+        maxTokens = Math.min(2048, Math.max(256, est));
+      }
       if (options.maxTokensCap && Number.isFinite(options.maxTokensCap)) {
-        maxTokens = Math.max(160, Math.min(maxTokens, Math.floor(options.maxTokensCap)));
+        maxTokens = Math.max(120, Math.min(maxTokens, Math.floor(options.maxTokensCap)));
       }
 
       const payload = {
@@ -4657,18 +4747,28 @@
     },
 
     _isNeuralPrimary() {
-      return State.settings?.useFastNmt === false || Boolean(this._azureBlocked);
+      return (State.settings?.useFastNmt === false || Boolean(this._azureBlocked)) && !FastNMTClient.isGtxAvailable();
     },
+
+    _groqModelCooldowns: new Map(),
 
     async process() {
       if (this._azureBusy || !State.active || isPageHidden()) return;
       this.resolveInstantSegments({forceAll: true});
       const hasLlmKey = Boolean(State.settings?.apiKey || State.settings?.groqApiKey);
+      const gtxFirstPass = (State.settings?.useFastNmt === false || this._azureBlocked) && FastNMTClient.isGtxAvailable();
       if (hasLlmKey && State.settings?.autoGeminiRefinement !== false) {
         this.scheduleVisibleRefinement(this._isNeuralPrimary() ? 150 : 350);
       }
       if (State.settings.useFastNmt === false || this._azureBlocked || Date.now() < (this._azureResume || 0)) {
-        if (!hasLlmKey && !IS_NODE_TEST) {
+        if (gtxFirstPass) {
+          const translatedNow = await this._runGtxEmergencyBatch();
+          if (translatedNow > 0 && State.active) {
+            setTimeout(() => this.process(), 120);
+          } else if (!this._refineBusy && !this._refineTimer) {
+            this._updateIdleStatus();
+          }
+        } else if (!hasLlmKey && FastNMTClient.isGtxAvailable()) {
           await this._runGtxEmergencyBatch();
         } else if (!this._refineBusy && !this._refineTimer) {
           const pendingVis = [...SegmentCollector.segments.values()].some(
@@ -4844,7 +4944,9 @@
     AUTO_USAGE_KEY: STORAGE_PREFIX + 'gemini_auto_usage',
 
     _refinementUsageKey(provider) {
-      return provider === 'gemini' ? this.AUTO_USAGE_KEY : this.AUTO_USAGE_KEY + '_groq';
+      if (provider === 'gemini') return this.AUTO_USAGE_KEY;
+      if (provider === 'groq') return this.AUTO_USAGE_KEY + '_groq';
+      return this.AUTO_USAGE_KEY + '_' + String(provider).replace(/[^a-z0-9_.-]/gi, '_');
     },
 
     async _reserveRefinement(estimatedTokens, now = Date.now(), provider = 'gemini') {
@@ -4862,10 +4964,12 @@
         dayCalls: daily.dayCalls || 0, dayTokens: daily.dayTokens || 0,
         resumeAt: staleErrorLock ? 0 : (stored.resumeAt || 0)
       };
-      if (next.resumeAt > now) return { wait: next.resumeAt - now, blocked: (!staleErrorLock && Boolean(stored.blocked)) || next.resumeAt - now > 5000 };
+      const isGroq = provider === 'groq' || String(provider).startsWith('groq_');
+      const maxNormalSpacing = isGroq ? 6500 : 5000;
+      if (next.resumeAt > now) return { wait: next.resumeAt - now, blocked: (!staleErrorLock && Boolean(stored.blocked)) || next.resumeAt - now > maxNormalSpacing };
       const limits = provider === 'gemini'
         ? [['dayCalls', 400, 1, 'запросы за сутки'], ['dayTokens', 600000, estimatedTokens, 'токены за сутки']]
-        : [['dayCalls', 350, 1, 'запросы за сутки'], ['dayTokens', 350000, estimatedTokens, 'токены за сутки']];
+        : [['dayCalls', 100, 1, 'запросы за сутки'], ['dayTokens', 195000, estimatedTokens, 'токены за сутки']];
       for (const [field, limit, cost, label] of limits) {
         if (next[field] + cost <= limit) continue;
         const reset = Date.parse(today + 'T00:00:00Z') + 86400000;
@@ -4875,8 +4979,8 @@
       next.monthCalls++;
       next.dayTokens += estimatedTokens;
       next.monthTokens += estimatedTokens;
-      const rpm = provider === 'groq'
-        ? Math.max(12, Math.min(25, Number(State.settings?.rpm) || 25))
+      const rpm = isGroq
+        ? Math.max(6, Math.min(10, Number(State.settings?.rpm) || 10))
         : Math.max(1, Math.min(12, Number(State.settings?.rpm) || DEFAULT_SETTINGS.rpm));
       next.resumeAt = now + Math.ceil(60000 / rpm);
       await GM.setValue(key, next);
@@ -5002,6 +5106,11 @@
       const source = seg?.sourceText || '';
       if (!source || seg.resolvedVia === 'glossary' || seg.autoRefined) return 0;
       if (!/[\u3040-\u30FF\u4E00-\u9FFF]/.test(source)) return 0;
+      // Save free LLM quota: simple short <option> labels (e.g. color/category names) already translated by fast NMT/GTX do not need expensive LLM refinement unless they contain complex conditions.
+      if (seg.role === 'option' && ['nmt-fast', 'cache-nmt'].includes(seg.resolvedVia) &&
+          source.length <= 24 && !/[。！？※]|敷金|礼金|違約金|不可|禁止|別途|必須|解約|保証/.test(source)) {
+        return 0;
+      }
       if (/(?:礼金|敷金|違約金|家具家電付き)/.test(source) && source.length >= 30) return 6;
       if (/(?:不可|禁止|必須|別途|注意|キャンセル|返品|保証)/.test(source) && source.length >= 20) return 6;
       if (!IS_NODE_TEST && LayoutSafety.isNavigationText(seg.element) &&
@@ -5228,11 +5337,17 @@
           }
           chars = batch.reduce((sum, seg) => sum + seg.sourceText.length, 0);
           const geminiCand = settings.apiKey ? { name: 'gemini', label: 'Gemini', model } : null;
-          const groqCand = settings.groqApiKey?.startsWith('gsk_')
-            ? { name: 'groq', label: 'GroqCloud', model: settings.model.startsWith('groq:') ? settings.model : 'groq:qwen/qwen3.8-27b' }
-            : null;
-          const preferGroq = settings.model.startsWith('groq:') && Boolean(groqCand);
-          const providers = (preferGroq ? [groqCand, geminiCand] : [geminiCand, groqCand]).filter(Boolean);
+          const groqModelsOrdered = settings.model.startsWith('groq:')
+            ? [settings.model.replace(/^groq:/i, ''), ...GROQ_FALLBACK_MODELS.filter(m => m !== settings.model.replace(/^groq:/i, ''))]
+            : [...GROQ_FALLBACK_MODELS];
+          const nowPick = Date.now();
+          const groqCands = settings.groqApiKey?.startsWith('gsk_')
+            ? groqModelsOrdered
+                .filter(m => (this._groqModelCooldowns.get(m) || 0) <= nowPick)
+                .map(m => ({ name: 'groq', label: 'GroqCloud', model: 'groq:' + m, groqModelId: m }))
+            : [];
+          const preferGroq = settings.model.startsWith('groq:') && groqCands.length > 0;
+          const providers = (preferGroq ? [...groqCands, geminiCand] : [geminiCand, ...groqCands]).filter(Boolean);
           const groups = new Map();
           const inputs = batch.map(seg => {
             const root = this._refinementBlock(seg);
@@ -5253,14 +5368,15 @@
           const hasUntranslated = batch.some(seg => seg.state === 'discovered');
           for (const candidate of providers) {
             if (!current()) return;
-            const usage = await this._reserveRefinement(estimate, Date.now(), candidate.name);
+            const usageKeyName = candidate.groqModelId ? ('groq_' + candidate.groqModelId) : candidate.name;
+            const usage = await this._reserveRefinement(estimate, Date.now(), usageKeyName);
             if (usage.reset || usage.wait) {
               nextAttempt = Math.min(nextAttempt, usage.wait || usage.reset - Date.now());
               if (usage.reset) {
                 this._setRefinementStatus(candidate.label + ': внутренний лимит — ' + usage.label +
                   ' (' + usage.used + ' из ' + usage.limit + ')', 'context_budget', { ...usage, provider: candidate.name });
               }
-              // Dual-Engine speedup: when untranslated segments are waiting in Zero-Azure mode and a second provider (Groq/Gemini) is ready, hand off immediately instead of sleeping 5s!
+              // Dual-Engine speedup: when untranslated segments are waiting in Zero-Azure mode and a second provider/model is ready, hand off immediately instead of sleeping!
               if (usage.wait && !usage.blocked && !(isNeuralPrimary && hasUntranslated && providers.length > 1)) break;
               continue;
             }
@@ -5317,13 +5433,17 @@
               const pause = res.retryAfter ? res.retryAfter * 1000 :
                 res.monthlyQuotaExhausted ? 86400000 : res.dailyQuotaExhausted ? this._refinementDailyPause(candidate.name) :
                 [401, 403, 404].includes(res.statusCode) ? 600000 :
+                res.statusCode === 503 ? 5000 :
                 res.statusCode === 400 ? 15000 : 20000;
               usage.blocked = true;
               usage.resumeAt = Math.max(usage.resumeAt, Date.now() + pause);
+              if (candidate.groqModelId) {
+                this._groqModelCooldowns.set(candidate.groqModelId, usage.resumeAt);
+              }
               this._setRefinementStatus(candidate.label + ': ' + (res.error || 'временно недоступен'),
                 'context_failed', { status: res.statusCode, provider: candidate.name });
             }
-            await GM.setValue(this._refinementUsageKey(candidate.name), usage);
+            await GM.setValue(this._refinementUsageKey(usageKeyName), usage);
             nextAttempt = Math.min(nextAttempt, usage.resumeAt - Date.now());
             if (res.success) {
               const sentIds = new Set(activeInputs.map(input => input.id));
@@ -5335,7 +5455,7 @@
           wait = Math.max(isNeuralPrimary ? 150 : 650, nextAttempt);
           retry = Number.isFinite(wait);
           if (!provider || !current()) {
-            if (!provider && isNeuralPrimary && hasUntranslated && !IS_NODE_TEST) {
+            if (!provider && hasUntranslated && FastNMTClient.isGtxAvailable()) {
               await this._runGtxEmergencyBatch(batch);
             }
             return;
@@ -6113,15 +6233,24 @@
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-text`)) {
           el.setAttribute(`data-${CSS_PREFIX}orig-text`, segment.sourceText);
         }
+        const hasLabelAttr = el.hasAttribute?.('label');
+        if (hasLabelAttr && !el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
+          el.setAttribute(`data-${CSS_PREFIX}orig-label`, el.getAttribute('label') || segment.sourceText);
+        }
         const orig = el.getAttribute(`data-${CSS_PREFIX}orig-text`) || segment.sourceText;
+        let rendered;
         if (displayMode === 'original') {
-          el.textContent = orig;
+          rendered = orig;
         } else if (displayMode === 'translation') {
-          el.textContent = segment.translation;
+          rendered = segment.translation;
         } else {
-          el.textContent = segment.translation.includes(orig)
+          rendered = segment.translation.includes(orig)
             ? segment.translation
             : `${segment.translation} (${orig})`;
+        }
+        el.textContent = rendered;
+        if (hasLabelAttr) {
+          el.setAttribute('label', displayMode === 'original' ? (el.getAttribute(`data-${CSS_PREFIX}orig-label`) || orig) : rendered);
         }
       } else if (tag === 'OPTGROUP') {
         if (!el.hasAttribute(`data-${CSS_PREFIX}orig-label`)) {
@@ -6260,7 +6389,7 @@
       if (!text || typeof text !== 'string') return text;
       return text
         .replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥')
-        .replace(/\(\s*(?:включая налог[аи]?|с уч[её]том налог[ао]в?)\s*\)/giu, '(с нал.)')
+        .replace(/\(\s*(?:включая налог[аи]?|с уч[её]том налог[ао]в?|с налогом|вкл\.?\s*налог)\s*\)/giu, '(с нал.)')
         .replace(/(?<![\p{L}\d])Бесплатная доставка(?![\p{L}\d])/gu, 'Дост. 0 ¥')
         .replace(/(?<![\p{L}\d])бесплатная доставка(?![\p{L}\d])/gu, 'дост. 0 ¥');
     },

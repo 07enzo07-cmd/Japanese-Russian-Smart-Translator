@@ -280,7 +280,7 @@ async function run() {
   await new Promise(resolve => setTimeout(resolve, 1050));
   clearTimeout(queue._refineTimer);
   queue._refineTimer = null;
-  assert.deepEqual(routes, ['gemini-test', 'groq:qwen/qwen3.8-27b']);
+  assert.deepEqual(routes, ['gemini-test', 'groq:openai/gpt-oss-120b']);
   assert.equal(recovery.refinementProvider, 'groq');
   assert.equal(queue.canResolveInstantly(recovery).provider, 'groq');
   assert.equal(store.get(queue.AUTO_USAGE_KEY).blocked, true);
@@ -1078,8 +1078,8 @@ async function runV210Tests() {
       }),
     });
   };
-  store.delete(queue.AUTO_USAGE_KEY);
-  store.delete(queue.AUTO_USAGE_KEY + '_groq');
+  for (const k of [...store.keys()]) if (k.startsWith(queue.AUTO_USAGE_KEY)) store.delete(k);
+  queue._groqModelCooldowns.clear();
   j.SegmentCollector.segments.clear();
   j.State.active = true;
   j.State.settings = {
@@ -1212,8 +1212,8 @@ async function runV210Tests() {
   j.VisibilityScheduler.getTranslationQueue = prevGetQueue;
 
   // 3. Zero-Azure Dual-Engine immediate handoff: when Gemini is in RPM cooldown, Groq immediately translates discovered segments (including <option> & short labels)
-  store.delete(queue.AUTO_USAGE_KEY);
-  store.delete(queue.AUTO_USAGE_KEY + '_groq');
+  for (const k of [...store.keys()]) if (k.startsWith(queue.AUTO_USAGE_KEY)) store.delete(k);
+  queue._groqModelCooldowns.clear();
   // Put Gemini in 4.5s RPM cooldown (not blocked, just rate-spaced)
   const nowDual = Date.now();
   const todayDual = new Date(nowDual).toISOString().slice(0, 10);
@@ -1301,6 +1301,122 @@ async function runV210Tests() {
   assert.ok(compactShip.includes('¥') && compactShip.includes('(с нал.)') && compactShip.includes('Дост. 0 ¥'),
     'compact currency cascade must shorten verbose shipping + tax text: ' + compactShip);
 
+  // --- Stage 12 (v2.3.1): 3-model Groq rotation on 429, tight Qwen max_tokens, free GTX first pass, option LLM-quota saving & live <option> stale recovery ---
+  // 1. Tight Qwen max_tokens for tiny 4-item (28-char) batch (never 700+ OTPM blowup)
+  const tinyQwen = gemini.buildGroqPayload(
+    [
+      { id: 'q1', sourceText: 'チャット', role: 'button' },
+      { id: 'q2', sourceText: '予約商品', role: 'text' },
+      { id: 'q3', sourceText: '在庫あり', role: 'text' },
+      { id: 'q4', sourceText: '送料確認', role: 'text' },
+    ],
+    'groq:qwen/qwen3.8-27b',
+    { contextual: true }
+  );
+  assert.ok(tinyQwen.max_tokens <= 260, `tiny 4-item Qwen batch must keep max_tokens tight (got ${tinyQwen.max_tokens})`);
+
+  // 2. 3-model Groq rotation on 429: gpt-oss-120b returns 429 -> immediately falls back to gpt-oss-20b in same pass
+  store.clear();
+  queue._groqModelCooldowns.clear();
+  j.SegmentCollector.segments.clear();
+  j.State.active = true;
+  j.State.settings = {
+    ...j.DEFAULT_SETTINGS,
+    useFastNmt: false,
+    apiKey: '',
+    groqApiKey: 'gsk_rotate_test_12345678901234567890',
+    model: 'gemini-3.5-flash-lite',
+    autoGeminiRefinement: true,
+    displayMode: 'translation',
+  };
+  const rotEl = {
+    isConnected: true, tagName: 'P', textContent: '防音性・クッション性に優れた極厚ラグマットです。',
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: () => {}, removeAttribute: () => {}, hasAttribute: () => false, getAttribute: () => null,
+    matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 150, bottom: 180, left: 10, right: 310, width: 300, height: 30 }),
+  };
+  j.SegmentCollector.segments.set('rot1', {
+    id: 'rot1', role: 'text', sourceText: rotEl.textContent, element: rotEl,
+    state: 'discovered', priority: 'visible',
+  });
+  const triedGroqModels = [];
+  request = opts => {
+    const body = JSON.parse(opts.data);
+    triedGroqModels.push(body.model);
+    if (body.model === 'openai/gpt-oss-120b') {
+      opts.onload({
+        status: 429,
+        responseHeaders: 'retry-after: 30\r\n',
+        responseText: JSON.stringify({ error: { message: 'Rate limit reached' } }),
+      });
+      return;
+    }
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ items: [{ id: 'rot1', translation: 'Толстый коврик с отличной шумоизоляцией и амортизацией.' }] }) } }],
+        usage: { total_tokens: 210 },
+      }),
+    });
+  };
+  queue.scheduleVisibleRefinement(10);
+  await new Promise(r => setTimeout(r, 450));
+  assert.deepEqual(triedGroqModels, ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'], '429 on gpt-oss-120b must rotate immediately to gpt-oss-20b');
+  assert.equal(j.SegmentCollector.segments.get('rot1').state, 'translated');
+  assert.ok((queue._groqModelCooldowns.get('openai/gpt-oss-120b') || 0) > Date.now(), 'rate-limited model must enter per-model cooldown');
+  assert.equal(queue._groqModelCooldowns.get('openai/gpt-oss-20b'), undefined, 'healthy sibling model must NOT enter cooldown');
+  if (queue._refineTimer) { clearTimeout(queue._refineTimer); queue._refineTimer = null; }
+
+  // 3. Free Google GTX first pass translates color <option>s immediately AND skips expensive LLM refinement on already-translated short <option>s
+  globalThis.__JRT_TEST_GTX = true;
+  j.FastNMTClient._gtxPausedUntil = 0;
+  j.FastNMTClient._gtxLastReqAt = 0;
+  j.SegmentCollector.segments.clear();
+  const cOptAttrs1 = new Map();
+  const cOptAttrs2 = new Map();
+  const cSelect = {
+    tagName: 'SELECT', hidden: false, options: { length: 9 }, labels: [],
+    getAttribute: () => null, hasAttribute: () => false, matches: () => false, closest: () => null,
+    getBoundingClientRect: () => ({ top: 260, bottom: 300, left: 10, right: 300, width: 290, height: 40 }),
+  };
+  const makeOpt = (text, attrs) => ({
+    isConnected: true, tagName: 'OPTION', textContent: text, selected: false,
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: (k, v) => attrs.set(k, String(v)), removeAttribute: k => attrs.delete(k),
+    hasAttribute: k => attrs.has(k), getAttribute: k => attrs.get(k) ?? null,
+    matches: () => false, closest: sel => (sel === 'select' ? cSelect : null),
+    querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  });
+  const cOpt1 = makeOpt('スノーグレー【在庫有】', cOptAttrs1);
+  const cOpt2 = makeOpt('ベージュ【在庫有】', cOptAttrs2);
+  const cSeg1 = { id: 'co1', role: 'option', sourceText: cOpt1.textContent, element: cOpt1, state: 'discovered', priority: 'visible' };
+  const cSeg2 = { id: 'co2', role: 'option', sourceText: cOpt2.textContent, element: cOpt2, state: 'discovered', priority: 'visible' };
+  j.SegmentCollector.segments.set('co1', cSeg1);
+  j.SegmentCollector.segments.set('co2', cSeg2);
+  let gtxCalled = false;
+  request = opts => {
+    assert.ok(opts.url.includes('translate.googleapis.com/translate_a/single'));
+    gtxCalled = true;
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify([[['Белоснежно-серый [В наличии]\nБежевый [В наличии]', 'src']]]),
+    });
+  };
+  const gtxCount = await queue._runGtxEmergencyBatch([cSeg1, cSeg2]);
+  assert.equal(gtxCalled, true);
+  assert.equal(gtxCount, 2);
+  assert.equal(cOpt1.textContent, 'Белоснежно-серый [В наличии]');
+  assert.equal(cOpt2.textContent, 'Бежевый [В наличии]');
+  assert.equal(queue._refinementPriority(cSeg1), 0, 'short <option> already translated by GTX must NOT burn free LLM quota');
+  delete globalThis.__JRT_TEST_GTX;
+
+  // 4. Compact currency compresses "(с налогом)" as well as "(включая налоги)"
+  const compactTax = j.Renderer._toCompactCurrency('Бесплатная доставка 8 999 иен (с налогом)');
+  assert.ok(compactTax.includes('(с нал.)') && compactTax.includes('Дост. 0 ¥') && compactTax.includes('8 999 ¥'), compactTax);
+
+  j.SegmentCollector.segments.clear();
   j.State.active = false;
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
