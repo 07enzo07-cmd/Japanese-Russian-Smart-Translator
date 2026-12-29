@@ -227,3 +227,12 @@
 - **Чистый нейроперевод без GTX-калек + Cerebras Cloud:** `useGtxDraft: false` по умолчанию, быстрая эстафета `Cerebras (1M ток/день, 30 RPM) ↔ Groq (3 модели, 30 RPM) ↔ Gemini (12 RPM)` со стартом `100 мс`.
 - **Safari на Mac:** обновлён в `~/Library/Containers/com.userscripts.macos.Userscripts-Extension/Data/Documents/scripts/JP-RU.user.js` (старый `Azure-Pilot.user.js` удалён, в папке ровно 1 файл).
 - **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` (Stage 1–13) — PASS; `node tests/run_tests.js` (T01–T88) — **88 из 88 PASS**.
+
+## 29 декабря 2026 — Версия 2.4.1 (Восстановление ключей/кэша Userscripts, Dual-Lane Pure-Neural Groq+Gemini и живая верификация в Safari)
+
+- **Обе ветки обновлены до `2.4.1`** ([Azure-Pilot.user.js](azure-safari-pilot/Azure-Pilot.user.js), [Japanese-Russian-Smart-Translator.user.js](Japanese-Russian-Smart-Translator.user.js), идентичная [Japanese-Russian-Smart-Translator.txt](Japanese-Russian-Smart-Translator.txt), оба `.meta.js`).
+- **Восстановление `GM`-хранилища и удаление Cerebras (`402`):** возвращён прежний `@name` (`Japanese Russian Smart Translator — Azure Pilot`) и имя файла `Azure-Pilot.user.js` в папке Safari Userscripts и `manifest.json` — все сохранённые ключи Gemini/Groq и ~3 000 записей кэша сразу вернулись; Cerebras удалён.
+- **Dual-Lane Pure-Neural (6 независимых квот):** непрерывная параллельная работа Groq (`openai/gpt-oss-20b` → `120b` → `qwen3.8-27b`, 18 эл./пакет) + Gemini (`3.5-flash-lite` → `2.5-flash-lite` → `3.6-flash`, 26 эл./пакет) без дублирования (`_inFlightRefineIds`), компактные промпты (−35% токенов).
+- **Универсальные фиксы по живому прогону в Safari:** фикс ложных `DIV:height` fallback на высоких `height: auto; overflow: hidden` секциях (`kakaku.com`: 223 → 0 на видимом экране), поддержка блочных карточек-ссылок `<a>` и `float: left` каталогов (`sameRow` в `siblingGuards`), пропуск скрытых CSS-спрайтов (`spriteCollected: 0`).
+- **Живая проверка в macOS Safari:** `tansu-gen.jp/products/65010004` (заголовки без CJK-разрядки, `<option label>` без мерцания), `kakaku.com` (239/239 видимых за ≤7 с, `visFallback: 0`, `spriteCollected: 0`), `news.web.nhk` (42/42 видимых на холодном кэше за ~8 с, `ls: normal`).
+- **Проверки:** `cmp -s` — OK; `node --check` — OK; `node tests/azure_pilot.cjs` (Stage 1–13) — PASS; `node tests/run_tests.js` (T01–T89) — **89 из 89 PASS**.

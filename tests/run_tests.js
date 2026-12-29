@@ -2995,6 +2995,71 @@ async function runSuite() {
     assert.strictEqual(SegmentCollector.segments.get('h4mix').state, 'discovered');
   });
 
+  await test('T89: (v2.4.1) float:left <li> inside block-card <a> does not false-trigger layout-fallback when sibling wraps to next row', async () => {
+    const prevWindow = globalThis.window;
+    globalThis.__JRT_TEST_LAYOUT = true;
+    try {
+      let liWidth = 65;
+      let sibRect = { left: 70, right: 116, top: 165, bottom: 177, width: 46, height: 12 };
+      let cardHeight = 50;
+      let cardScrollHeight = 60;
+      const styles = new Map();
+      const mkEl = (tag, cls, getRect, getMetrics = {}) => ({
+        nodeType: 1, tagName: tag, className: cls, isConnected: true,
+        style: {}, children: [],
+        getBoundingClientRect: getRect,
+        get clientWidth() { return getMetrics.cw ? getMetrics.cw() : Math.round(getRect().width); },
+        get scrollWidth() { return getMetrics.sw ? getMetrics.sw() : Math.round(getRect().width); },
+        get clientHeight() { return getMetrics.ch ? getMetrics.ch() : Math.round(getRect().height); },
+        get scrollHeight() { return getMetrics.sh ? getMetrics.sh() : Math.round(getRect().height); },
+        matches: sel => sel.split(',').some(s => s.trim().toLowerCase() === tag.toLowerCase()),
+        closest: () => null,
+        querySelector: q => (tag === 'A' && /ul/.test(q) ? ulEl : null),
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        contains: () => false,
+      });
+      const bodyEl = { nodeType: 1, tagName: 'BODY', children: [] };
+      let sectionHeight = 665;
+      const sectionDiv = mkEl('DIV', 'c-list2',
+        () => ({ left: 0, right: 720, top: 100, bottom: 100 + sectionHeight, width: 720, height: sectionHeight }),
+        { ch: () => sectionHeight, sh: () => sectionHeight + 9 }
+      );
+      const cardA = mkEl('A', 'p-catList_cell',
+        () => ({ left: 0, right: 239, top: 141, bottom: 141 + cardHeight, width: 239, height: cardHeight }),
+        { ch: () => cardHeight, sh: () => cardScrollHeight }
+      );
+      const ulEl = mkEl('UL', 'p-catList_items', () => ({ left: 60, right: 239, top: 165, bottom: 189, width: 179, height: 24 }));
+      const li1 = mkEl('LI', 'p-catList_items_item', () => ({ left: 60, right: 60 + liWidth, top: 165, bottom: 177, width: liWidth, height: 12 }));
+      const li2 = mkEl('LI', 'p-catList_items_item', () => sibRect);
+      sectionDiv.parentElement = bodyEl; sectionDiv.ownerDocument = { body: bodyEl }; sectionDiv.children = [cardA];
+      cardA.parentElement = sectionDiv; cardA.ownerDocument = { body: bodyEl }; cardA.children = [ulEl];
+      ulEl.parentElement = cardA; ulEl.ownerDocument = { body: bodyEl }; ulEl.children = [li1, li2];
+      li1.parentElement = ulEl; li1.ownerDocument = { body: bodyEl };
+      li2.parentElement = ulEl; li2.ownerDocument = { body: bodyEl };
+
+      styles.set(sectionDiv, { display: 'block', position: 'static', float: 'none', overflowX: 'hidden', overflowY: 'hidden', lineHeight: '16px', fontSize: '14px', whiteSpace: 'normal' });
+      styles.set(cardA, { display: 'block', position: 'relative', float: 'none', overflowX: 'visible', overflowY: 'visible', lineHeight: '13px', fontSize: '12px', whiteSpace: 'normal' });
+      styles.set(ulEl, { display: 'block', position: 'static', float: 'none', overflowX: 'visible', overflowY: 'visible', lineHeight: '13px', fontSize: '12px', whiteSpace: 'normal' });
+      styles.set(li1, { display: 'list-item', position: 'static', float: 'left', overflowX: 'visible', overflowY: 'visible', lineHeight: '12px', fontSize: '10px', whiteSpace: 'normal' });
+      styles.set(li2, { display: 'list-item', position: 'static', float: 'left', overflowX: 'visible', overflowY: 'visible', lineHeight: '12px', fontSize: '10px', whiteSpace: 'normal' });
+      globalThis.window = { innerWidth: 1200, innerHeight: 800, getComputedStyle: n => styles.get(n) || { display: 'block', position: 'static', float: 'none', overflowX: 'visible', overflowY: 'visible', lineHeight: '16px', fontSize: '14px', whiteSpace: 'normal' } };
+
+      const boxes = LayoutSafety.measureConstraints(li1, false, false);
+      // Simulate Russian translation growing li1 to 115px, cleanly wrapping li2 onto row 2 (top: 177), and growing cardA + tall height:auto overflow:hidden sectionDiv
+      liWidth = 115;
+      sibRect = { left: 60, right: 110, top: 177, bottom: 189, width: 50, height: 12 };
+      cardHeight = 62;
+      cardScrollHeight = 76;
+      sectionHeight = 689;
+      const issue = LayoutSafety.exceedsConstraints(boxes);
+      assert.strictEqual(issue, null, `float:left <li> inside block-card <a> with wrapped sibling must NOT trigger layout-fallback (got: ${issue})`);
+    } finally {
+      delete globalThis.__JRT_TEST_LAYOUT;
+      globalThis.window = prevWindow;
+    }
+  });
+
   RequestQueue.stop();
 
   console.log(`\n======================================================`);

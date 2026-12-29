@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.4.0
+// @version      2.4.1
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.4.0';
+  const SCRIPT_VERSION = '2.4.1';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -1134,15 +1134,34 @@
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
         const style = window.getComputedStyle(el);
         if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
-        // Skip visually-hidden screen-reader-only (sr-only) elements (1x1px / clip: rect(0,0,0,0))
+        // Skip visually-hidden screen-reader-only (sr-only) and CSS image-replacement elements
         if (!IS_NODE_TEST && style) {
           if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clip === 'rect(0, 0, 0, 0)' ||
               (style.clipPath && style.clipPath.includes('inset(50%)'))) {
             return false;
           }
+          if (parseFloat(style.textIndent) <= -999 && /hidden|clip/.test(style.overflowX)) {
+            return false;
+          }
           const rect = el.getBoundingClientRect?.();
           if (rect && rect.width > 0 && rect.width <= 2 && rect.height > 0 && rect.height <= 2) {
             return false;
+          }
+          // Skip text pushed completely below a compact overflow-hidden sprite box (e.g. height:0; padding-top:Npx)
+          if (rect && rect.width > 0 && rect.height > 0) {
+            for (let p = el.parentElement, d = 0; p && d < 2 && p !== el.ownerDocument?.body; p = p.parentElement, d++) {
+              const ps = window.getComputedStyle(p);
+              if (!ps) break;
+              if (parseFloat(ps.textIndent) <= -999 && /hidden|clip/.test(ps.overflowX)) {
+                return false;
+              }
+              if (/hidden|clip/.test(ps.overflowY)) {
+                const pr = p.getBoundingClientRect?.();
+                if (pr && pr.height > 0 && pr.height <= 80 && rect.top >= pr.bottom - 1) {
+                  return false;
+                }
+              }
+            }
           }
         }
       }
@@ -1628,8 +1647,13 @@
             this._lastSparseScan = Date.now();
             this._scheduleScan(180);
           }
-          if (typeof RequestQueue !== 'undefined' && typeof RequestQueue.scheduleVisibleRefinement === 'function') {
-            RequestQueue.scheduleVisibleRefinement();
+          if (typeof RequestQueue !== 'undefined') {
+            if (typeof RequestQueue._launchParallelGroqLane === 'function' && RequestQueue._isNeuralPrimary?.()) {
+              RequestQueue._launchParallelGroqLane();
+            }
+            if (typeof RequestQueue.scheduleVisibleRefinement === 'function') {
+              RequestQueue.scheduleVisibleRefinement();
+            }
           }
           if (typeof UI !== 'undefined' && typeof UI.updateContextStatus === 'function') {
             UI.updateContextStatus();
@@ -6865,8 +6889,11 @@
         const style = window.getComputedStyle(node);
         const isInline = style.display === 'inline';
         const positioned = /^(absolute|fixed|sticky)$/.test(style.position);
+        const isBlockCardLink = node !== el && node.tagName === 'A' &&
+          (/^(block|flex|grid|table)/.test(style.display) ||
+            Boolean(node.querySelector?.('ul,ol,p,div,h1,h2,h3,h4,h5,h6,article,section,table')));
         const control = node.matches(this._controlSelector) ||
-          (node.tagName === 'A' && !node.querySelector('img,picture,figure'));
+          (node.tagName === 'A' && !isBlockCardLink && !node.querySelector('img,picture,figure'));
         const hasPillChrome = node.tagName === 'BUTTON' || node.getAttribute?.('role') === 'button' ||
           Boolean(style.backgroundColor && style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent') ||
           parseFloat(style.borderLeftWidth) > 0 || parseFloat(style.borderRightWidth) > 0;
@@ -6883,10 +6910,12 @@
           const pStyle = node.parentElement && node.parentElement !== el.ownerDocument?.body ? window.getComputedStyle(node.parentElement) : null;
           const isFlexNavItem = node.tagName === 'LI' && /flex/.test(pStyle?.display || '') &&
             Boolean(node.closest?.('nav,header,[role="navigation"],[role="menubar"],[role="tablist"]'));
-          const isColumn = !isFlexNavItem && (
+          const isFlowChip = (style.float && style.float !== 'none') || style.display === 'inline-block';
+          const isColumn = !isFlexNavItem && !isFlowChip && (
             /grid|table/.test(pStyle?.display || '') ||
             (/flex/.test(pStyle?.display || '') && rect.width >= 120) ||
-            /card|item|col|box|cell|aside|sidebar/i.test(node.className || '') ||
+            /card|col|box|cell|aside|sidebar/i.test(node.className || '') ||
+            (/item/i.test(node.className || '') && rect.width >= 120) ||
             /^(TD|TH|ARTICLE|ASIDE|SECTION)$/.test(node.tagName)
           );
           if (isColumn && columnAncestors.length < 6) {
@@ -6915,11 +6944,11 @@
           const pRect = p && p !== el.ownerDocument?.body ? p.getBoundingClientRect?.() : null;
           if (pRect && pRect.right - rect.right >= 36) freeUnstyledLabel = true;
         }
-        const fixedBudget = positioned || control || (!canWrap && !isInline && (clips || narrow || style.whiteSpace === 'nowrap'));
+        const fixedBudget = positioned || control || (!canWrap && !isInline && ((clips && (node === el || compact)) || narrow || style.whiteSpace === 'nowrap'));
         if (!fixedBudget && !compact && !flowField && !clips && !popup) continue;
         boxes.push({
           node, width: rect.width, height: rect.height, lineHeight, fixedBudget,
-          isInline, control, hasPillChrome, positioned, clips, hasEllipsis, explicitWidth,
+          isInline, control, hasPillChrome, positioned, clips, clipsX, clipsY, hasEllipsis, explicitWidth,
           bottom: rect.bottom,
           growWidth: (navigation && !positioned && !clips && (node === el || control)) ||
             freeUnstyledLabel ||
@@ -6981,6 +7010,8 @@
         for (const sib of meta.siblingGuards) {
           const sr = sib.node.getBoundingClientRect?.();
           if (!sr) continue;
+          const sameRow = sr.top < tRect.bottom - 2 && sr.bottom > tRect.top + 2;
+          if (!sameRow) continue;
           const sLeft = sr.left ?? (sr.right - sr.width);
           if (sib.side === 'right' && (tRect.right > sLeft + 1 || (sLeft > sib.origLeft + 14 && sr.right > meta.tightestRight + 3))) {
             return 'SIBLING:collision';
@@ -6991,7 +7022,7 @@
         }
       }
       for (const box of boxes) {
-        const {node, width, height, bottom, lineHeight, fixedBudget, growWidth, isInline, clips,
+        const {node, width, height, bottom, lineHeight, fixedBudget, growWidth, isInline, clips, clipsY,
           hasEllipsis, control, isPopup, allowGrowth, overflowX, overflowY, popupOverflowX, popupOverflowY} = box;
         const rect = node.getBoundingClientRect();
         // Skip width-growth checks on a pure unclipped inline node (its parent box guards real boundaries)
@@ -7001,7 +7032,9 @@
         if (!hasEllipsis && !popupOverflowX && node.clientWidth > 0 && node.scrollWidth - node.clientWidth > overflowX + 3) {
           return node.tagName + ':horizontal-overflow';
         }
-        if (!hasEllipsis && !isClampedTarget && !popupOverflowY && node.clientHeight > 0 && node.scrollHeight - node.clientHeight > overflowY + 3) {
+        if (!hasEllipsis && !isClampedTarget && !popupOverflowY &&
+            (clipsY || box.positioned || (node === targetNode && fixedBudget)) &&
+            node.clientHeight > 0 && node.scrollHeight - node.clientHeight > overflowY + 3) {
           return node.tagName + ':vertical-overflow';
         }
         if (rect.right > vw + 2 && width <= vw) return node.tagName + ':viewport-x';

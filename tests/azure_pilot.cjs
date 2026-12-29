@@ -1416,55 +1416,82 @@ async function runV210Tests() {
   const compactTax = j.Renderer._toCompactCurrency('Бесплатная доставка 8 999 иен (с налогом)');
   assert.ok(compactTax.includes('(с нал.)') && compactTax.includes('Дост. 0 ¥') && compactTax.includes('8 999 ¥'), compactTax);
 
-  // --- Stage 13 (v2.4.0): Pure-Neural default (no GTX draft when LLM keys exist) & Cerebras Cloud integration ---
-  assert.equal(j.DEFAULT_SETTINGS.useGtxDraft, false, 'v2.4.0 must disable rough GTX draft by default');
+  // --- Stage 13 (v2.4.1): Dual-Lane Parallel Pure-Neural (Groq Fast Lane + Gemini 3-model pool simultaneously, zero overlap) ---
+  assert.equal(j.DEFAULT_SETTINGS.useGtxDraft, false, 'v2.4.1 must disable rough GTX draft by default');
   store.clear();
   queue._groqModelCooldowns.clear();
+  queue._inFlightRefineIds.clear();
+  queue._groqLaneBusy = false;
   j.SegmentCollector.segments.clear();
   j.State.active = true;
   j.State.settings = {
     ...j.DEFAULT_SETTINGS,
     useFastNmt: false,
     useGtxDraft: false,
-    apiKey: 'AIza_cb_test',
-    groqApiKey: 'gsk_cb_test_12345678901234567890',
-    cerebrasApiKey: 'csk-test-cerebras-key-1234567890',
+    apiKey: 'AIza_dual_lane_test',
+    groqApiKey: 'gsk_dual_lane_test_12345678901234567890',
     model: 'gemini-3.5-flash-lite',
     autoGeminiRefinement: true,
     displayMode: 'translation',
   };
   assert.equal(queue._isNeuralPrimary(), true, 'Pure-Neural mode must stay active when useGtxDraft is false');
-  const cbEl = {
-    isConnected: true, tagName: 'SPAN', textContent: '高反発タイプ',
+  const makeLaneEl = (text, top) => ({
+    isConnected: true, tagName: 'P', textContent: text,
     classList: { add: () => {}, remove: () => {}, contains: () => false },
     setAttribute: () => {}, removeAttribute: () => {}, hasAttribute: () => false, getAttribute: () => null,
     matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
-    getBoundingClientRect: () => ({ top: 160, bottom: 190, left: 10, right: 200, width: 190, height: 30 }),
-  };
-  j.SegmentCollector.segments.set('cb1', {
-    id: 'cb1', role: 'button', sourceText: cbEl.textContent, element: cbEl,
-    state: 'discovered', priority: 'visible',
+    getBoundingClientRect: () => ({ top, bottom: top + 24, left: 10, right: 300, width: 290, height: 24 }),
   });
-  let cbUrl = '';
-  let cbModel = '';
+  for (let i = 1; i <= 24; i++) {
+    const el = makeLaneEl(`高反発ラグマットの特徴その${i}です。`, 100 + i * 30);
+    j.SegmentCollector.segments.set(`dl${i}`, {
+      id: `dl${i}`, role: 'text', sourceText: el.textContent, element: el,
+      state: 'discovered', priority: 'visible',
+    });
+  }
+  const groqSentIds = new Set();
+  const geminiSentIds = new Set();
+  let groqFastModel = '';
   request = opts => {
-    cbUrl = opts.url;
     const body = JSON.parse(opts.data);
-    cbModel = body.model;
-    opts.onload({
+    if (opts.url.includes('api.groq.com')) {
+      groqFastModel = body.model;
+      const items = JSON.parse(body.messages[1].content).items;
+      items.forEach(it => groqSentIds.add(it.id));
+      setTimeout(() => opts.onload({
+        status: 200,
+        responseText: JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ items: items.map(it => ({ id: it.id, translation: `Groq ${it.id}` })) }) } }],
+          usage: { total_tokens: 240 },
+        }),
+      }), 40);
+      return;
+    }
+    const items = JSON.parse(body.contents[0].parts[0].text).items;
+    items.forEach(it => geminiSentIds.add(it.id));
+    setTimeout(() => opts.onload({
       status: 200,
       responseText: JSON.stringify({
-        choices: [{ message: { content: JSON.stringify({ items: [{ id: 'cb1', translation: 'С повышенной упругостью' }] }) } }],
-        usage: { total_tokens: 180 },
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ items: items.map(it => ({ id: it.id, translation: `Gemini ${it.id}` })) }) }] } }],
+        usageMetadata: { totalTokenCount: 260 },
       }),
-    });
+    }), 60);
   };
-  queue.scheduleVisibleRefinement(10);
-  await new Promise(r => setTimeout(r, 400));
-  assert.ok(cbUrl.includes('api.cerebras.ai'), 'when cerebrasApiKey is set, Cerebras (~0.35s) must lead the neural relay');
-  assert.equal(cbModel, 'gpt-oss-120b');
-  assert.equal(j.SegmentCollector.segments.get('cb1').translation, 'С повышенной упругостью');
+  globalThis.__JRT_TEST_DUAL_LANE = true;
+  try {
+    await queue.process();
+    await new Promise(r => setTimeout(r, 450));
+  } finally {
+    delete globalThis.__JRT_TEST_DUAL_LANE;
+  }
+  assert.equal(groqFastModel, 'openai/gpt-oss-20b', 'parallel fast lane must lead with ultra-fast openai/gpt-oss-20b');
+  assert.ok(groqSentIds.size >= 15, `Groq fast lane must take top ~18 items (got ${groqSentIds.size})`);
+  assert.ok(geminiSentIds.size >= 1, `Gemini lane must concurrently take remaining items (got ${geminiSentIds.size})`);
+  for (const id of groqSentIds) {
+    assert.equal(geminiSentIds.has(id), false, `Dual-Lane must NEVER duplicate segment ${id} across Groq and Gemini`);
+  }
   if (queue._refineTimer) { clearTimeout(queue._refineTimer); queue._refineTimer = null; }
+  if (queue._groqLaneTimer) { clearTimeout(queue._groqLaneTimer); queue._groqLaneTimer = null; }
 
   j.SegmentCollector.segments.clear();
   j.State.active = false;
