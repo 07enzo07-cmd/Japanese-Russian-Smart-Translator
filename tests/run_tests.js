@@ -2701,6 +2701,73 @@ async function runSuite() {
     if (JRT.UI) JRT.UI.showUpdateNotice = prevShow;
   });
 
+  await test('T84: (v2.3.0) Visible <option> priority, partial SPA JP+RU stale recovery, compact narrow <label> & tax/shipping compression', async () => {
+    // 1. <option> inside a visible <select> (<= 40 options) is classified as 'visible', while huge select (>40) stays 'prefetch'
+    const visSelect = {
+      tagName: 'SELECT', hidden: false, options: { length: 12 },
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ top: 180, bottom: 220, left: 10, right: 320, width: 310, height: 40 }),
+    };
+    const hugeSelect = {
+      tagName: 'SELECT', hidden: false, options: { length: 65 },
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ top: 180, bottom: 220, left: 10, right: 320, width: 310, height: 40 }),
+    };
+    const zeroRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });
+    const visOpt = { tagName: 'OPTION', closest: sel => (sel === 'select' ? visSelect : null), getBoundingClientRect: zeroRect };
+    const hugeOpt = { tagName: 'OPTION', closest: sel => (sel === 'select' ? hugeSelect : null), getBoundingClientRect: zeroRect };
+    assert.strictEqual(VisibilityScheduler.classifyElementPriority(visOpt), 'visible', '<option> in visible compact <select> must be visible');
+    assert.strictEqual(VisibilityScheduler.classifyElementPriority(hugeOpt), 'prefetch', '<option> in >40 option <select> must stay prefetch');
+
+    // 2. Partial SPA overwrite mixing Japanese + Russian inside a translated element triggers detectStale and recovers cleanly
+    SegmentCollector.segments.clear();
+    State.detection = { isJapanese: true };
+    State.settings = { ...JRT.DEFAULT_SETTINGS, displayMode: 'translation' };
+    const attrs = new Map([['data-jrt-state', 'translated'], ['data-jrt-orig-text', '東京都への最短お届け日を表示します']]);
+    const prefTextNode = { nodeType: 3, nodeValue: '大阪府' };
+    const mainTextNode = { nodeType: 3, nodeValue: 'Показывает ближайшую дату доставки в Токио' };
+    const liveDiv = {
+      nodeType: 1, tagName: 'DIV', isConnected: true, children: [],
+      childNodes: [prefTextNode, mainTextNode],
+      get textContent() { return this.childNodes.map(n => n.nodeValue).join(''); },
+      set textContent(v) { mainTextNode.nodeValue = v; prefTextNode.nodeValue = ''; },
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: k => attrs.delete(k),
+      hasAttribute: k => attrs.has(k),
+      matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      style: { removeProperty: () => {} },
+    };
+    Renderer._origTextNodes.set(liveDiv, [
+      { node: prefTextNode, orig: '東京都', rendered: '' },
+      { node: mainTextNode, orig: 'への最短お届け日を表示します', rendered: 'Показывает ближайшую дату доставки в Токио' },
+    ]);
+    SegmentCollector.segments.set('mix1', {
+      id: 'mix1', element: liveDiv, role: 'text', renderMode: 'replace',
+      sourceText: '東京都への最短お届け日を表示します',
+      translation: 'Показывает ближайшую дату доставки в Токио',
+      state: 'translated',
+    });
+    const staleIds = SegmentCollector.detectStale();
+    assert.deepStrictEqual(staleIds, ['mix1'], 'mixed JP+RU SPA overwrite must be detected as stale');
+    assert.strictEqual(SegmentCollector.segments.get('mix1').state, 'discovered', 'recovered segment must return to discovered queue');
+    assert.strictEqual(SegmentCollector.segments.get('mix1').sourceText, '大阪府への最短お届け日を表示します', 'recovered sourceText must combine site update + restored Japanese tail');
+
+    // 3. Narrow <label> (26px) with 数量 returns compact 'Кол-во', and _toCompactCurrency compresses shipping + tax strings
+    const narrowLbl = {
+      tagName: 'LABEL',
+      getBoundingClientRect: () => ({ width: 26, height: 18 }),
+      closest: sel => (/label/i.test(sel) ? narrowLbl : null),
+    };
+    assert.strictEqual(LayoutSafety.compactTableLabel(narrowLbl, '数量'), 'Кол-во', 'narrow 26px label 数量 must use compact Кол-во');
+    assert.strictEqual(Glossary.lookup('【即日出荷】'), '[Отгрузка сегодня]');
+    assert.strictEqual(Glossary.lookup('×売り切れ'), '× Продано');
+    const c1 = Renderer._toCompactCurrency('Бесплатная доставка 7 999 иен (включая налоги)', 1);
+    const c2 = Renderer._toCompactCurrency('Бесплатная доставка 7 999 иен (включая налоги)', 2);
+    assert.ok(c1.includes('(с нал.)') && c1.includes('¥'), 'level-1 compact currency must shorten tax & yen: ' + c1);
+    assert.ok(c2.includes('Дост. 0 ¥') && c2.includes('(с нал.)'), 'level-2 compact currency must shorten free shipping: ' + c2);
+  });
+
   RequestQueue.stop();
 
   console.log(`\n======================================================`);

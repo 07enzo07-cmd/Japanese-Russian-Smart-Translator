@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.2.0
+// @version      2.3.0
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.2.0';
+  const SCRIPT_VERSION = '2.3.0';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -1134,6 +1134,17 @@
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
         const style = window.getComputedStyle(el);
         if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+        // Skip visually-hidden screen-reader-only (sr-only) elements (1x1px / clip: rect(0,0,0,0))
+        if (!IS_NODE_TEST && style) {
+          if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clip === 'rect(0, 0, 0, 0)' ||
+              (style.clipPath && style.clipPath.includes('inset(50%)'))) {
+            return false;
+          }
+          const rect = el.getBoundingClientRect?.();
+          if (rect && rect.width > 0 && rect.width <= 2 && rect.height > 0 && rect.height <= 2) {
+            return false;
+          }
+        }
       }
 
       const cellControl = el.closest?.(this.CELL_CONTROL_SELECTOR);
@@ -1394,18 +1405,24 @@
               seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) &&
               !seg.element.hasAttribute?.(`data-${CSS_PREFIX}layout-fallback`)) {
             const liveText = this.extractText(seg.element, true);
+            const hasNewJapanese = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveText) &&
+              liveText !== seg.translation &&
+              (!seg.translation || !seg.translation.includes(liveText));
             if (liveText && liveText !== seg.sourceText && liveText !== seg.translation &&
-                LanguageDetector.isJapaneseText(liveText, pageIsJapanese)) {
+                (LanguageDetector.isJapaneseText(liveText, pageIsJapanese) || hasNewJapanese)) {
               if (typeof Renderer !== 'undefined') {
                 Renderer._removeTranslation(id, undefined, true);
               }
-              seg.state = 'discovered';
-              seg.sourceText = liveText;
-              seg.autoRefined = false;
-              seg.refinementRetry = null;
-              seg.translation = null;
-              seg.retries = 0;
-              staleIds.push(id);
+              const cleanLive = this.extractText(seg.element, true);
+              if (cleanLive && LanguageDetector.isJapaneseText(cleanLive, pageIsJapanese)) {
+                seg.state = 'discovered';
+                seg.sourceText = cleanLive;
+                seg.autoRefined = false;
+                seg.refinementRetry = null;
+                seg.translation = null;
+                seg.retries = 0;
+                staleIds.push(id);
+              }
             }
           }
           continue;
@@ -1493,7 +1510,15 @@
       }
 
       if (isOption) {
-        if (rect.bottom >= -50 && rect.top <= vh + 200) {
+        // Options inside a visible <select> must be translated right away so native iOS/macOS pickers open in Russian!
+        if (rect.bottom >= -20 && rect.top <= vh + 40) {
+          const parentSelect = el.closest?.('select');
+          if (!parentSelect || !parentSelect.options || parentSelect.options.length <= 40) {
+            return 'visible';
+          }
+          return 'prefetch';
+        }
+        if (rect.bottom >= -50 && rect.top <= vh + 240) {
           return 'prefetch';
         }
         return 'background';
@@ -1663,6 +1688,10 @@
       this._revealHandler = event => {
         if (!State.active || event.target.closest?.(SegmentCollector.OWN_SELECTOR)) return;
         const target = event.target;
+        const selectEl = target.closest?.('select');
+        if (selectEl) {
+          this._pendingDirtyRoots.add(selectEl);
+        }
         const menu = target.closest?.('nav,[role="navigation"],[role="menu"],[role="tablist"],[aria-expanded],details,[class*="menu"],[class*="filter"],[class*="accordion"],[class*="dropdown"]');
         const control = target.closest?.('[aria-controls]');
         if (menu && !menu.contains(event.relatedTarget)) this._pendingDirtyRoots.add(menu);
@@ -2101,8 +2130,18 @@
       ['税抜',           'без налога'],
       ['送料無料',       'Бесплатная доставка'],
       ['在庫あり',       'В наличии'],
+      ['在庫有',         'В наличии'],
+      ['【在庫有】',     '[В наличии]'],
+      ['【即日出荷】',   '[Отгрузка сегодня]'],
+      ['即日出荷',       'Отгрузка сегодня'],
+      ['【予約】',       '[Предзаказ]'],
       ['在庫なし',       'Нет в наличии'],
       ['売り切れ',       'Продано'],
+      ['×売り切れ',      '× Продано'],
+      ['数量',           'Кол-во'],
+      ['カラー',         'Цвет'],
+      ['サイズ',         'Размер'],
+      ['チャット',       'Чат'],
       ['在庫数',         'На складе'],
       ['付属品',         'Комплектация'],
       ['メーカー',       'Производитель'],
@@ -5840,10 +5879,10 @@
         el.textContent = el.getAttribute(`data-${CSS_PREFIX}orig-text`);
       }
       if (el.querySelectorAll) {
-        const hiddenChildren = el.querySelectorAll(`rt, rp, [${CSS_PREFIX}hidden-child="1"]`);
+        const hiddenChildren = el.querySelectorAll(`rt, rp, [data-${CSS_PREFIX}hidden-child="1"]`);
         for (const hc of hiddenChildren) {
           if (hc.style) hc.style.display = '';
-          hc.removeAttribute?.(`${CSS_PREFIX}hidden-child`);
+          hc.removeAttribute?.(`data-${CSS_PREFIX}hidden-child`);
         }
       }
     },
@@ -5919,9 +5958,11 @@
             item.rendered = '';
             item.node.nodeValue = item.rendered;
             const pe = item.node.parentElement;
-            if (pe && pe !== el && (pe.tagName === 'SUP' || pe.tagName === 'SUB' || pe.tagName === 'BR')) {
+            if (pe && pe !== el && /^(SPAN|STRONG|B|EM|SMALL|MARK|FONT|SUP|SUB|BR)$/.test(pe.tagName || '') &&
+                !pe.querySelector?.('img,svg,input,button,a,select,textarea') &&
+                !(pe.textContent || '').trim()) {
               if (pe.style) pe.style.display = 'none';
-              pe.setAttribute?.(`${CSS_PREFIX}hidden-child`, '1');
+              pe.setAttribute?.(`data-${CSS_PREFIX}hidden-child`, '1');
             }
           }
         }
@@ -5931,7 +5972,7 @@
           const brs = el.querySelectorAll('br');
           for (const br of brs) {
             if (br.style) br.style.display = 'none';
-            br.setAttribute?.(`${CSS_PREFIX}hidden-child`, '1');
+            br.setAttribute?.(`data-${CSS_PREFIX}hidden-child`, '1');
           }
         }
       } else if (!el.children || el.children.length === 0) {
@@ -6186,7 +6227,11 @@
 
     _toCompactCurrency(text) {
       if (!text || typeof text !== 'string') return text;
-      return text.replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥');
+      return text
+        .replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥')
+        .replace(/\(\s*(?:включая налог[аи]?|с уч[её]том налог[ао]в?)\s*\)/giu, '(с нал.)')
+        .replace(/(?<![\p{L}\d])Бесплатная доставка(?![\p{L}\d])/gu, 'Дост. 0 ¥')
+        .replace(/(?<![\p{L}\d])бесплатная доставка(?![\p{L}\d])/gu, 'дост. 0 ¥');
     },
 
     _setFit(el, fit, fitControl = null) {
@@ -6862,15 +6907,17 @@
     },
 
     compactTableLabel(el, source) {
-      const cell = el?.closest?.('td,th,dt,[role="rowheader"],[role="columnheader"]');
+      const cell = el?.closest?.('td,th,dt,label,[role="rowheader"],[role="columnheader"]');
       const width = cell?.getBoundingClientRect?.().width;
-      if (!(width > 0 && width <= 125)) return '';
+      const isLabel = cell?.tagName === 'LABEL';
+      if (!(width > 0 && width <= (isLabel ? 65 : 125))) return '';
       const labels = {
         '住所': 'Адрес', '所在地': 'Адрес', '交通': 'Проезд', '築年': 'Год',
         '築年月': 'Постройка', '建築年': 'Год', '階数': 'Этажей',
         '階建': 'Этажей', '構造': 'Каркас', '間取り': 'План', '広さ': 'Площадь',
         '専有面積': 'Площадь', '建物種別': 'Тип дома', '階/階建': 'Этаж / всего',
         '敷金/保証金': 'Залог / гарантия', '礼金/償却': 'Взнос / удержание',
+        '数量': 'Кол-во', 'カラー': 'Цвет', 'サイズ': 'Размер',
       };
       return labels[source.normalize('NFKC').trim()] || '';
     },

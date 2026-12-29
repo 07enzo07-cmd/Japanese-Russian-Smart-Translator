@@ -1159,6 +1159,148 @@ async function runV210Tests() {
   j.RemoteUpdater.isValidRemoteScript = prevValidate;
   global.window = origWinCsp;
 
+  // --- Stage 11 (v2.3.0): Zero-Azure Dual-Engine, silent 401 failover, visible <option>, compact labels & SPA partial-JP recovery ---
+  // 1. Default settings & v8 -> v9 migration disable Azure NMT by default and keep LLM refinement enabled
+  assert.equal(j.DEFAULT_SETTINGS.useFastNmt, false, 'v2.3.0 must disable Azure NMT by default');
+  assert.equal(j.DEFAULT_SETTINGS.settingsVersion, 9, 'v2.3.0 must bump settingsVersion to 9');
+  store.set('jrt_pilot_settings', { settingsVersion: 8, useFastNmt: true, autoGeminiRefinement: false, model: 'gemini-3.5-flash-lite' });
+  const migratedV9 = await j.Settings.load();
+  assert.equal(migratedV9.useFastNmt, false, 'migration v8->v9 must switch useFastNmt to false');
+  assert.equal(migratedV9.autoGeminiRefinement, true, 'migration v8->v9 must enable autoGeminiRefinement');
+  assert.equal(migratedV9.settingsVersion, 9);
+
+  // 2. Silent Azure HTTP 401 failover: if user explicitly had Azure on and gets 401 while Gemini/Groq key exists, do NOT pause with "Azure HTTP 401"
+  j.SegmentCollector.segments.clear();
+  queue._azureBlocked = false;
+  queue._azureInFlight = 0;
+  queue._azureResume = 0;
+  queue._refineBusy = false;
+  if (queue._refineTimer) { clearTimeout(queue._refineTimer); queue._refineTimer = null; }
+  j.State.active = true;
+  j.State.status = 'translating';
+  j.State.statusMessage = '';
+  j.State.settings = {
+    ...j.DEFAULT_SETTINGS,
+    useFastNmt: true,
+    apiKey: 'AIza_failover_key',
+    groqApiKey: 'gsk_failover_key_12345678901234567890',
+    autoGeminiRefinement: true,
+    displayMode: 'translation',
+  };
+  const prevFastBatch = j.FastNMTClient.translateBatch;
+  j.FastNMTClient.translateBatch = async () => ({ status: 'Azure HTTP 401', blocked: true });
+  const foEl = {
+    isConnected: true, tagName: 'P', textContent: '在庫状況・出荷目安のご案内です。',
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: () => {}, removeAttribute: () => {}, hasAttribute: () => false, getAttribute: () => null,
+    matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 120, bottom: 150, left: 10, right: 310, width: 300, height: 30 }),
+  };
+  const foSeg = {
+    id: 'fo1', role: 'text', sourceText: foEl.textContent, element: foEl,
+    state: 'discovered', priority: 'visible',
+  };
+  j.SegmentCollector.segments.set('fo1', foSeg);
+  const prevGetQueue = j.VisibilityScheduler.getTranslationQueue;
+  j.VisibilityScheduler.getTranslationQueue = () => [foSeg];
+  await queue.process();
+  assert.equal(queue._azureBlocked, true, '401 must mark Azure blocked');
+  assert.notEqual(j.State.status, 'paused', 'Azure 401 with Gemini/Groq key must NOT pause status');
+  assert.ok(!String(j.State.statusMessage || '').includes('401'), 'status message must not show Azure HTTP 401 when LLM keys exist');
+  if (queue._refineTimer) { clearTimeout(queue._refineTimer); queue._refineTimer = null; }
+  j.FastNMTClient.translateBatch = prevFastBatch;
+  j.VisibilityScheduler.getTranslationQueue = prevGetQueue;
+
+  // 3. Zero-Azure Dual-Engine immediate handoff: when Gemini is in RPM cooldown, Groq immediately translates discovered segments (including <option> & short labels)
+  store.delete(queue.AUTO_USAGE_KEY);
+  store.delete(queue.AUTO_USAGE_KEY + '_groq');
+  // Put Gemini in 4.5s RPM cooldown (not blocked, just rate-spaced)
+  const nowDual = Date.now();
+  const todayDual = new Date(nowDual).toISOString().slice(0, 10);
+  store.set(queue.AUTO_USAGE_KEY, {
+    schemaVersion: j.SCRIPT_VERSION, month: todayDual.slice(0, 7), day: todayDual,
+    monthCalls: 1, monthTokens: 1000, dayCalls: 1, dayTokens: 1000,
+    resumeAt: nowDual + 4500, blocked: false,
+  });
+  j.SegmentCollector.segments.clear();
+  j.State.active = true;
+  j.State.settings = {
+    ...j.DEFAULT_SETTINGS,
+    useFastNmt: false,
+    apiKey: 'AIza_dual_key',
+    groqApiKey: 'gsk_dual_key_12345678901234567890',
+    model: 'gemini-3.5-flash-lite',
+    autoGeminiRefinement: true,
+    displayMode: 'translation',
+  };
+  const selectParent = {
+    tagName: 'SELECT', hidden: false, options: { length: 5 }, labels: [],
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ top: 200, bottom: 240, left: 10, right: 300, width: 290, height: 40 }),
+  };
+  const optAttrs = new Map();
+  const optEl = {
+    isConnected: true, tagName: 'OPTION', textContent: 'ラベンダーピンク【在庫有】',
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: (k, v) => optAttrs.set(k, String(v)), removeAttribute: k => optAttrs.delete(k),
+    hasAttribute: k => optAttrs.has(k), getAttribute: k => optAttrs.get(k) ?? null,
+    matches: () => false, closest: sel => (sel === 'select' ? selectParent : null),
+    querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+  assert.equal(j.VisibilityScheduler.classifyElementPriority(optEl), 'visible', '<option> inside visible <select> must be classified as visible');
+  const shortEl = {
+    isConnected: true, tagName: 'SPAN', textContent: '予約商品',
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+    setAttribute: () => {}, removeAttribute: () => {}, hasAttribute: () => false, getAttribute: () => null,
+    matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 260, bottom: 280, left: 10, right: 120, width: 110, height: 20 }),
+  };
+  j.SegmentCollector.segments.set('opt1', {
+    id: 'opt1', role: 'option', sourceText: optEl.textContent, element: optEl,
+    state: 'discovered', priority: 'visible',
+  });
+  j.SegmentCollector.segments.set('sh1', {
+    id: 'sh1', role: 'text', sourceText: shortEl.textContent, element: shortEl,
+    state: 'discovered', priority: 'visible',
+  });
+  let dualUrl = '';
+  let dualIds = [];
+  request = opts => {
+    dualUrl = opts.url;
+    const body = JSON.parse(opts.data);
+    const payload = JSON.parse(body.messages[1].content);
+    dualIds = payload.items.map(i => i.id);
+    opts.onload({
+      status: 200,
+      responseText: JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ items: [
+          { id: 'opt1', translation: 'Лавандово-розовый (в наличии)' },
+          { id: 'sh1', translation: 'Предзаказ' },
+        ] }) } }],
+        usage: { total_tokens: 320 },
+      }),
+    });
+  };
+  queue.scheduleVisibleRefinement(10);
+  await new Promise(r => setTimeout(r, 450));
+  assert.ok(dualUrl.includes('api.groq.com'), 'during Gemini RPM cooldown in Zero-Azure mode, Groq must take over immediately');
+  assert.ok(dualIds.includes('opt1'), 'visible <option> must be included in LLM translation batch');
+  assert.ok(dualIds.includes('sh1'), 'short 4-char discovered segment must be translated in Zero-Azure mode');
+  assert.equal(optEl.textContent, 'Лавандово-розовый (в наличии)', '<option> textContent must update to Russian');
+  assert.equal(j.SegmentCollector.segments.get('opt1').state, 'translated');
+  assert.equal(j.SegmentCollector.segments.get('sh1').state, 'translated');
+  if (queue._refineTimer) { clearTimeout(queue._refineTimer); queue._refineTimer = null; }
+  j.SegmentCollector.segments.clear();
+
+  // 4. Compact e-commerce labels (数量 -> Кол-во, チャット -> Чат) & compact shipping/tax currency formatting
+  assert.equal(j.Glossary.lookup('数量'), 'Кол-во');
+  assert.equal(j.Glossary.lookup('チャット'), 'Чат');
+  assert.equal(j.Glossary.lookup('【在庫有】'), '[В наличии]');
+  const compactShip = j.Renderer._toCompactCurrency('Бесплатная доставка 7 999 иен (включая налоги)', 2);
+  assert.ok(compactShip.includes('¥') && compactShip.includes('(с нал.)') && compactShip.includes('Дост. 0 ¥'),
+    'compact currency cascade must shorten verbose shipping + tax text: ' + compactShip);
+
   j.State.active = false;
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

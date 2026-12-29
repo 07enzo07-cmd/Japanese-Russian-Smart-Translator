@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator — Azure Pilot
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.2.0
+// @version      2.3.0
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -14,6 +14,7 @@
 // @connect      generativelanguage.googleapis.com
 // @connect      api.groq.com
 // @connect      api.cognitive.microsofttranslator.com
+// @connect      translate.googleapis.com
 // @connect      raw.githubusercontent.com
 // @updateURL    https://raw.githubusercontent.com/07enzo07-cmd/Japanese-Russian-Smart-Translator/main/azure-safari-pilot/Azure-Pilot.meta.js
 // @downloadURL  https://raw.githubusercontent.com/07enzo07-cmd/Japanese-Russian-Smart-Translator/main/azure-safari-pilot/Azure-Pilot.user.js
@@ -39,7 +40,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.2.0';
+  const SCRIPT_VERSION = '2.3.0';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_pilot_';
@@ -466,10 +467,10 @@
     maxConcurrent: 1,
     burstSize: 3,
 
-    // Progressive Fast-First-Screen Strategy (v2.2.0 Universal Hybrid NMT + Contextual LLM)
+    // Progressive Fast-First-Screen Strategy (v2.3.0 Zero-Azure Dual-Engine: Gemini + Groq LPU + optional GTX/Azure)
     autoTranslate: true,
     autoGeminiRefinement: true,
-    useFastNmt: true,                    // Instant 0.3s NMT pass + contextual LLM refinement
+    useFastNmt: false,                   // Optional legacy Azure NMT layer (disabled by default; Gemini + Groq run directly)
     translateBackground: true,
     conserveLargePages: true, // Only visible and near-screen segments on very large pages.
     pauseBackgroundInHiddenTab: true,
@@ -494,7 +495,7 @@
     // UI
     uiCollapsed: false,
     fabOffset: null,
-    settingsVersion: 8,
+    settingsVersion: 9,
   };
 
   const DEPRECATED_GROQ_MODELS = new Set([
@@ -532,6 +533,12 @@
             parsed.translateBackground = true;
             parsed.pauseBackgroundInHiddenTab = true;
             parsed.settingsVersion = 8;
+          }
+          if (parsed.settingsVersion < 9) {
+            // v2.3.0 migration: move off expired Azure Free Trial onto Zero-Azure Gemini + Groq Dual-Engine
+            parsed.useFastNmt = false;
+            parsed.autoGeminiRefinement = true;
+            parsed.settingsVersion = 9;
           }
           this._cache = { ...DEFAULT_SETTINGS, ...parsed, apiKey: '', groqApiKey: '' };
         } else {
@@ -1172,6 +1179,17 @@
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
         const style = window.getComputedStyle(el);
         if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+        // Skip visually-hidden screen-reader-only (sr-only) elements (1x1px / clip: rect(0,0,0,0))
+        if (!IS_NODE_TEST && style) {
+          if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clip === 'rect(0, 0, 0, 0)' ||
+              (style.clipPath && style.clipPath.includes('inset(50%)'))) {
+            return false;
+          }
+          const rect = el.getBoundingClientRect?.();
+          if (rect && rect.width > 0 && rect.width <= 2 && rect.height > 0 && rect.height <= 2) {
+            return false;
+          }
+        }
       }
 
       const cellControl = el.closest?.(this.CELL_CONTROL_SELECTOR);
@@ -1432,18 +1450,24 @@
               seg.element.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) &&
               !seg.element.hasAttribute?.(`data-${CSS_PREFIX}layout-fallback`)) {
             const liveText = this.extractText(seg.element, true);
+            const hasNewJapanese = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(liveText) &&
+              liveText !== seg.translation &&
+              (!seg.translation || !seg.translation.includes(liveText));
             if (liveText && liveText !== seg.sourceText && liveText !== seg.translation &&
-                LanguageDetector.isJapaneseText(liveText, pageIsJapanese)) {
+                (LanguageDetector.isJapaneseText(liveText, pageIsJapanese) || hasNewJapanese)) {
               if (typeof Renderer !== 'undefined') {
                 Renderer._removeTranslation(id, undefined, true);
               }
-              seg.state = 'discovered';
-              seg.sourceText = liveText;
-              seg.autoRefined = false;
-              seg.refinementRetry = null;
-              seg.translation = null;
-              seg.retries = 0;
-              staleIds.push(id);
+              const cleanLive = this.extractText(seg.element, true);
+              if (cleanLive && LanguageDetector.isJapaneseText(cleanLive, pageIsJapanese)) {
+                seg.state = 'discovered';
+                seg.sourceText = cleanLive;
+                seg.autoRefined = false;
+                seg.refinementRetry = null;
+                seg.translation = null;
+                seg.retries = 0;
+                staleIds.push(id);
+              }
             }
           }
           continue;
@@ -1531,7 +1555,15 @@
       }
 
       if (isOption) {
-        if (rect.bottom >= -50 && rect.top <= vh + 200) {
+        // Options inside a visible <select> must be translated right away so native iOS/macOS pickers open in Russian!
+        if (rect.bottom >= -20 && rect.top <= vh + 40) {
+          const parentSelect = el.closest?.('select');
+          if (!parentSelect || !parentSelect.options || parentSelect.options.length <= 40) {
+            return 'visible';
+          }
+          return 'prefetch';
+        }
+        if (rect.bottom >= -50 && rect.top <= vh + 240) {
           return 'prefetch';
         }
         return 'background';
@@ -1701,6 +1733,10 @@
       this._revealHandler = event => {
         if (!State.active || event.target.closest?.(SegmentCollector.OWN_SELECTOR)) return;
         const target = event.target;
+        const selectEl = target.closest?.('select');
+        if (selectEl) {
+          this._pendingDirtyRoots.add(selectEl);
+        }
         const menu = target.closest?.('nav,[role="navigation"],[role="menu"],[role="tablist"],[aria-expanded],details,[class*="menu"],[class*="filter"],[class*="accordion"],[class*="dropdown"]');
         const control = target.closest?.('[aria-controls]');
         if (menu && !menu.contains(event.relatedTarget)) this._pendingDirtyRoots.add(menu);
@@ -2139,8 +2175,18 @@
       ['税抜',           'без налога'],
       ['送料無料',       'Бесплатная доставка'],
       ['在庫あり',       'В наличии'],
+      ['在庫有',         'В наличии'],
+      ['【在庫有】',     '[В наличии]'],
+      ['【即日出荷】',   '[Отгрузка сегодня]'],
+      ['即日出荷',       'Отгрузка сегодня'],
+      ['【予約】',       '[Предзаказ]'],
       ['在庫なし',       'Нет в наличии'],
       ['売り切れ',       'Продано'],
+      ['×売り切れ',      '× Продано'],
+      ['数量',           'Кол-во'],
+      ['カラー',         'Цвет'],
+      ['サイズ',         'Размер'],
+      ['チャット',       'Чат'],
       ['在庫数',         'На складе'],
       ['付属品',         'Комплектация'],
       ['メーカー',       'Производитель'],
@@ -3122,6 +3168,7 @@
   const AZURE_URL = 'https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&from=ja&to=ru';
   const AZURE_KEY_STORAGE = 'jrt_azure_translator_key';
   const AZURE_NMT_CACHE_MODEL = 'azure-nmt';
+  const GTX_BACKUP_URL = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=ru&dt=t';
   // Optional key for a private family copy. Leave empty in the project template.
   const AZURE_PERSONAL_KEY = '';
   const AZURE_REGION = 'northeurope';
@@ -3130,10 +3177,44 @@
     MAX_BATCH_ITEMS: 20,
     MAX_BATCH_CHARS: 2400,
     MAX_SINGLE_TEXT_CHARS: 9500,
+    _gtxPausedUntil: 0,
 
     async getAzureKey() {
       const savedKey = await GM.getValue(AZURE_KEY_STORAGE, '');
       return savedKey || AZURE_PERSONAL_KEY.trim();
+    },
+
+    async translateBatchGtx(segments) {
+      if (!hasGMxhr || Date.now() < this._gtxPausedUntil || !Array.isArray(segments) || !segments.length) {
+        return { values: null, blocked: true };
+      }
+      const lines = segments.map(s => String(s.sourceText || '').replace(/[\r\n]+/g, ' ').trim());
+      try {
+        const resp = await new Promise((resolve, reject) => GM.xmlHttpRequest({
+          method: 'POST',
+          url: GTX_BACKUP_URL,
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          data: 'q=' + encodeURIComponent(lines.join('\n')),
+          timeout: 6500,
+          responseType: 'text',
+          onload: resolve,
+          onerror: () => reject(Error('GTX network error')),
+          ontimeout: () => reject(Error('GTX timeout')),
+        }));
+        if (resp.status !== 200) {
+          this._gtxPausedUntil = Date.now() + (resp.status === 429 ? 120000 : 30000);
+          return { values: null, blocked: resp.status === 403 };
+        }
+        const data = JSON.parse(resp.responseText || 'null');
+        if (!Array.isArray(data) || !Array.isArray(data[0])) return { values: null };
+        const joined = data[0].map(p => (Array.isArray(p) ? (p[0] || '') : '')).join('');
+        const out = joined.split('\n').map(s => s.trim());
+        if (out.length !== segments.length || out.some(v => !v)) return { values: null };
+        return { values: out };
+      } catch {
+        this._gtxPausedUntil = Date.now() + 60000;
+        return { values: null };
+      }
     },
 
     async translateBatch(segments, candidateKey) {
@@ -4575,11 +4656,28 @@
       else if (this._azureInFlight < 2) this._azureInFlight = 2;
     },
 
+    _isNeuralPrimary() {
+      return State.settings?.useFastNmt === false || Boolean(this._azureBlocked);
+    },
+
     async process() {
       if (this._azureBusy || !State.active || isPageHidden()) return;
       this.resolveInstantSegments({forceAll: true});
-      this.scheduleVisibleRefinement();
-      if (State.settings.useFastNmt === false || this._azureBlocked || Date.now() < (this._azureResume || 0)) return;
+      const hasLlmKey = Boolean(State.settings?.apiKey || State.settings?.groqApiKey);
+      if (hasLlmKey && State.settings?.autoGeminiRefinement !== false) {
+        this.scheduleVisibleRefinement(this._isNeuralPrimary() ? 150 : 350);
+      }
+      if (State.settings.useFastNmt === false || this._azureBlocked || Date.now() < (this._azureResume || 0)) {
+        if (!hasLlmKey && !IS_NODE_TEST) {
+          await this._runGtxEmergencyBatch();
+        } else if (!this._refineBusy && !this._refineTimer) {
+          const pendingVis = [...SegmentCollector.segments.values()].some(
+            s => s.state === 'discovered' && (s.priority === 'visible' || VisibilityScheduler._visibleIds.has(s.id))
+          );
+          if (!pendingVis) this._updateIdleStatus();
+        }
+        return;
+      }
       const groups = new Map();
       let chars = 0;
       let hasMoreVisible = false;
@@ -4615,6 +4713,12 @@
         const result = await FastNMTClient.translateBatch(batches.map(([first]) => ({sourceText: first.source})));
         if (result.status) {
           this._azureBlocked = result.blocked;
+          if (result.blocked && hasLlmKey) {
+            Telemetry.logEvent('azure_auto_disabled', { reason: result.status });
+            this._updateStatus('translating', 'Переводим через Gemini + Groq...');
+            this.scheduleVisibleRefinement(150);
+            return;
+          }
           const err = Error(result.status);
           err.retry = result.retry;
           throw err;
@@ -4642,13 +4746,58 @@
         this._azureFailures = (this._azureFailures || 0) + 1;
         delay = Math.max(error.retry || 0, Math.min(60000, 1000 * 2 ** Math.min(6,this._azureFailures)));
         this._azureResume = Date.now() + delay;
-        this._updateStatus('paused', error.message || 'Azure временно недоступен');
+        if (hasLlmKey) {
+          this.scheduleVisibleRefinement(150);
+        } else {
+          this._updateStatus('paused', error.message || 'Azure временно недоступен');
+        }
       } finally {
         for (const group of batches) {
           for (const { segment: seg } of group) seg._azureInFlight = false;
         }
         this._azureInFlight = Math.max(0, this._azureInFlight - 1);
-        if (!this._azureBlocked && State.active) setTimeout(() => this.process(), delay);
+        if (!this._azureBlocked && State.active && State.settings.useFastNmt !== false) setTimeout(() => this.process(), delay);
+      }
+    },
+
+    async _runGtxEmergencyBatch(explicitSegments = null) {
+      if (this._gtxBusy || !State.active || isPageHidden()) return 0;
+      const sourceQueue = explicitSegments || VisibilityScheduler.getTranslationQueue();
+      const groups = new Map();
+      let chars = 0;
+      for (const seg of sourceQueue) {
+        if (seg.priority === 'background' || seg.state !== 'discovered') continue;
+        if (groups.has(seg.sourceText)) { groups.get(seg.sourceText).push(seg); continue; }
+        if (groups.size && (groups.size >= 16 || chars + seg.sourceText.length > 1400)) break;
+        groups.set(seg.sourceText, [seg]);
+        chars += seg.sourceText.length;
+      }
+      if (!groups.size) return 0;
+      this._gtxBusy = true;
+      try {
+        const groupList = [...groups.values()];
+        const res = await FastNMTClient.translateBatchGtx(groupList.map(g => ({ sourceText: g[0].sourceText })));
+        if (!res.values) return 0;
+        const toRender = [];
+        groupList.forEach((group, i) => {
+          const tr = res.values[i];
+          if (!tr) return;
+          for (const seg of group) {
+            if (!seg.element?.isConnected || seg.state !== 'discovered') continue;
+            seg.translation = tr;
+            seg.state = 'translated';
+            seg.resolvedVia = 'nmt-fast';
+            TranslationCache.set(seg.sourceText, AZURE_NMT_CACHE_MODEL, tr, seg.role, 'nmt');
+            toRender.push(seg);
+            this.stats.segmentsTranslated++;
+            Telemetry.recordApiTranslation(seg.priority === 'visible' ? 'wave1-visible' : undefined);
+          }
+        });
+        if (toRender.length) Renderer.renderBatch(toRender);
+        UI.updateStats();
+        return toRender.length;
+      } finally {
+        this._gtxBusy = false;
       }
     },
 
@@ -4715,8 +4864,8 @@
       };
       if (next.resumeAt > now) return { wait: next.resumeAt - now, blocked: (!staleErrorLock && Boolean(stored.blocked)) || next.resumeAt - now > 5000 };
       const limits = provider === 'gemini'
-        ? [['dayCalls', 200, 1, 'запросы за сутки'], ['dayTokens', 600000, estimatedTokens, 'токены за сутки']]
-        : [['dayCalls', 120, 1, 'запросы за сутки'], ['dayTokens', 100000, estimatedTokens, 'токены за сутки']];
+        ? [['dayCalls', 400, 1, 'запросы за сутки'], ['dayTokens', 600000, estimatedTokens, 'токены за сутки']]
+        : [['dayCalls', 350, 1, 'запросы за сутки'], ['dayTokens', 350000, estimatedTokens, 'токены за сутки']];
       for (const [field, limit, cost, label] of limits) {
         if (next[field] + cost <= limit) continue;
         const reset = Date.parse(today + 'T00:00:00Z') + 86400000;
@@ -4726,7 +4875,9 @@
       next.monthCalls++;
       next.dayTokens += estimatedTokens;
       next.monthTokens += estimatedTokens;
-      const rpm = Math.max(1, Math.min(12, Number(State.settings?.rpm) || DEFAULT_SETTINGS.rpm));
+      const rpm = provider === 'groq'
+        ? Math.max(12, Math.min(25, Number(State.settings?.rpm) || 25))
+        : Math.max(1, Math.min(12, Number(State.settings?.rpm) || DEFAULT_SETTINGS.rpm));
       next.resumeAt = now + Math.ceil(60000 / rpm);
       await GM.setValue(key, next);
       return next;
@@ -4864,6 +5015,7 @@
       if (['nmt-fast', 'cache-nmt', 'cache'].includes(seg.resolvedVia)) return 2;
       if (['link', 'list-item', 'table-cell', 'term', 'definition', 'price-label', 'caption'].includes(seg.role) ||
           seg.element?.closest?.('article, li, tr, td, th, dt, dd, section, main')) return 2;
+      if (seg.state === 'discovered' && this._isNeuralPrimary()) return 2;
       return source.length >= 10 ? 1 : 0;
     },
 
@@ -4909,14 +5061,20 @@
       UI.updateStats();
     },
 
-    scheduleVisibleRefinement(delay = 350) {
-      if (!State.active || this._refineTimer || this._refineBusy || !State.settings?.autoGeminiRefinement ||
+    scheduleVisibleRefinement(delay = 150) {
+      if (!State.active || !State.settings?.autoGeminiRefinement ||
           (!State.settings.apiKey && !State.settings.groqApiKey) || !hasGMgetValue || !hasGMsetValue) return;
+      if (this._refineBusy) {
+        this._refinePendingScroll = true;
+        return;
+      }
+      if (this._refineTimer) return;
       this._refineTimer = setTimeout(async () => {
         this._refineTimer = null;
         if (!State.active || isPageHidden() || !State.settings.autoGeminiRefinement) return;
         const settings = {...State.settings};
         const epoch = this._navigationEpoch;
+        const isNeuralPrimary = this._isNeuralPrimary();
         const canRefine = seg => {
           const draft = ['nmt-fast','cache-nmt','cache'].includes(seg.resolvedVia);
           return (seg.state === 'discovered' || (seg.state === 'translated' && draft)) &&
@@ -4926,12 +5084,35 @@
             !TranslationCache.isPrivateOrSensitive(seg.sourceText) &&
             !seg.element.closest?.(SegmentCollector.LIVE_SELECTOR);
         };
-        const isEligible = seg => canRefine(seg) &&
-          !seg.element.closest?.('[hidden],[aria-hidden="true"]') &&
-          VisibilityScheduler.classifyElementPriority(seg.element) === 'visible' &&
-          (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function' ||
-            !['hidden', 'collapse'].includes(window.getComputedStyle(seg.element).visibility));
-        const eligibleSegs = [...SegmentCollector.segments.values()].filter(isEligible);
+        const isVisibleEligible = seg => {
+          if (!canRefine(seg)) return false;
+          const tag = (seg.element.tagName || '').toUpperCase();
+          if (tag === 'OPTION' || tag === 'OPTGROUP') {
+            return VisibilityScheduler.classifyElementPriority(seg.element) === 'visible';
+          }
+          return !seg.element.closest?.('[hidden],[aria-hidden="true"]') &&
+            VisibilityScheduler.classifyElementPriority(seg.element) === 'visible' &&
+            (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function' ||
+              !['hidden', 'collapse'].includes(window.getComputedStyle(seg.element).visibility));
+        };
+        const isPrefetchEligible = seg => {
+          if (!isNeuralPrimary || seg.state !== 'discovered' || !canRefine(seg)) return false;
+          const tag = (seg.element.tagName || '').toUpperCase();
+          if (tag === 'OPTION' || tag === 'OPTGROUP') {
+            return VisibilityScheduler.classifyElementPriority(seg.element) === 'prefetch';
+          }
+          return !seg.element.closest?.('[hidden],[aria-hidden="true"]') &&
+            VisibilityScheduler.classifyElementPriority(seg.element) === 'prefetch' &&
+            (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function' ||
+              !['hidden', 'collapse'].includes(window.getComputedStyle(seg.element).visibility));
+        };
+        let targetMode = 'visible';
+        let eligibleSegs = [...SegmentCollector.segments.values()].filter(isVisibleEligible);
+        if (!eligibleSegs.length && isNeuralPrimary && !IS_NODE_TEST) {
+          eligibleSegs = [...SegmentCollector.segments.values()].filter(isPrefetchEligible);
+          targetMode = 'prefetch';
+        }
+        const isEligible = targetMode === 'visible' ? isVisibleEligible : isPrefetchEligible;
         const prioMap = new Map();
         const rankMap = new Map();
         for (const seg of eligibleSegs) {
@@ -4940,10 +5121,14 @@
         }
         const ranked = eligibleSegs.sort((a, b) => (prioMap.get(b.id) - prioMap.get(a.id)) || (rankMap.get(a.id) - rankMap.get(b.id)));
         const seed = ranked[0];
-        if (!seed || !prioMap.get(seed.id)) return;
+        if (!seed || !prioMap.get(seed.id)) {
+          if (isNeuralPrimary) this._updateIdleStatus();
+          return;
+        }
         const block = this._refinementBlock(seed);
         const ordered = ranked.filter(seg => prioMap.get(seg.id) || this._refinementBlock(seg) === block);
-        const maxBatchItems = 16;
+        const maxBatchItems = isNeuralPrimary ? 20 : 16;
+        const maxBatchChars = isNeuralPrimary ? 1800 : 1300;
         let batch = [];
         const batchGroups = new Map();
         const dedupSeen = new Map();
@@ -4971,7 +5156,7 @@
             continue;
           }
           if (batch.length >= maxBatchItems) continue;
-          if (chars + seg.sourceText.length > 1300 && batch.length > 0) continue;
+          if (chars + seg.sourceText.length > maxBatchChars && batch.length > 0) continue;
           batch.push(seg);
           dedupSeen.set(dedupKey, seg.id);
           batchGroups.set(seg.id, [seg]);
@@ -5065,6 +5250,7 @@
           let res;
           let provider;
           let nextAttempt = Infinity;
+          const hasUntranslated = batch.some(seg => seg.state === 'discovered');
           for (const candidate of providers) {
             if (!current()) return;
             const usage = await this._reserveRefinement(estimate, Date.now(), candidate.name);
@@ -5074,7 +5260,8 @@
                 this._setRefinementStatus(candidate.label + ': внутренний лимит — ' + usage.label +
                   ' (' + usage.used + ' из ' + usage.limit + ')', 'context_budget', { ...usage, provider: candidate.name });
               }
-              if (usage.wait && !usage.blocked) break;
+              // Dual-Engine speedup: when untranslated segments are waiting in Zero-Azure mode and a second provider (Groq/Gemini) is ready, hand off immediately instead of sleeping 5s!
+              if (usage.wait && !usage.blocked && !(isNeuralPrimary && hasUntranslated && providers.length > 1)) break;
               continue;
             }
             if (!current()) return;
@@ -5094,6 +5281,9 @@
             }
             this._setRefinementStatus(candidate.label + ' переводит видимые блоки', 'context_requested',
               { count: activeInputs.length, provider: candidate.name });
+            if (isNeuralPrimary && hasUntranslated) {
+              this._updateStatus('translating', `${candidate.label} переводит...`);
+            }
             this.stats.requestsSent++;
             this._recordRecentRequest();
             const refineFallback = candidate.name === 'gemini'
@@ -5142,9 +5332,14 @@
               break;
             }
           }
-          wait = Math.max(650, nextAttempt);
+          wait = Math.max(isNeuralPrimary ? 150 : 650, nextAttempt);
           retry = Number.isFinite(wait);
-          if (!provider || !current()) return;
+          if (!provider || !current()) {
+            if (!provider && isNeuralPrimary && hasUntranslated && !IS_NODE_TEST) {
+              await this._runGtxEmergencyBatch(batch);
+            }
+            return;
+          }
           let applied = 0;
           const returned = new Set();
           const refinedToRender = [];
@@ -5159,6 +5354,7 @@
                 seg.refinementOutcome = `rejected:${provider.name}`;
                 continue;
               }
+              const wasUntranslated = seg.state === 'discovered';
               seg.refinementOutcome = `accepted:${provider.name}`;
               seg.autoRefined = true;
               seg.refinementRetry = null;
@@ -5168,6 +5364,11 @@
               seg.refinementProvider = provider.name;
               seg.nmtDraft = false;
               seg.refinementScope = allOriginals.get(seg.id).scope;
+              if (wasUntranslated) {
+                this.stats.segmentsTranslated++;
+                if (!this.stats.firstTranslationAt) this.stats.firstTranslationAt = Date.now();
+                Telemetry.recordApiTranslation(targetMode === 'visible' ? 'wave1-visible' : undefined);
+              }
               if (!savedToCache && seg.refinementScope) {
                 TranslationCache.set(seg.sourceText, model, item.translation, seg.role, 'llm', seg.element, seg.refinementScope, provider.name);
                 savedToCache = true;
@@ -5191,6 +5392,14 @@
             }
           }
           if (applied) await TranslationCache._persist();
+          if (isNeuralPrimary) {
+            const hasMoreWork = [...SegmentCollector.segments.values()].some(seg => isVisibleEligible(seg) || isPrefetchEligible(seg));
+            if (hasMoreWork && providers.length > 1) {
+              wait = 200;
+              retry = true;
+            }
+            this._updateIdleStatus();
+          }
           this._setRefinementStatus(`Последний запрос к ${provider.label} — принято ${applied} фрагментов`,
             'context_applied', { applied, requested: batch.length, provider: provider.name });
         } catch {
@@ -5198,9 +5407,14 @@
         } finally {
           if (lease?.acquired) await this._releaseCrossTabLease();
           this._refineBusy = false;
+          if (this._refinePendingScroll) {
+            this._refinePendingScroll = false;
+            retry = true;
+            if (!Number.isFinite(wait)) wait = isNeuralPrimary ? 200 : 650;
+          }
           if (retry) this.scheduleVisibleRefinement(wait);
         }
-      }, Math.min(Math.max(350, delay), 2147483647));
+      }, Math.min(Math.max(150, delay), 2147483647));
     },
 
     _updateIdleStatus() {
@@ -5696,10 +5910,10 @@
         el.textContent = el.getAttribute(`data-${CSS_PREFIX}orig-text`);
       }
       if (el.querySelectorAll) {
-        const hiddenChildren = el.querySelectorAll(`rt, rp, [${CSS_PREFIX}hidden-child="1"]`);
+        const hiddenChildren = el.querySelectorAll(`rt, rp, [data-${CSS_PREFIX}hidden-child="1"]`);
         for (const hc of hiddenChildren) {
           if (hc.style) hc.style.display = '';
-          hc.removeAttribute?.(`${CSS_PREFIX}hidden-child`);
+          hc.removeAttribute?.(`data-${CSS_PREFIX}hidden-child`);
         }
       }
     },
@@ -5775,9 +5989,11 @@
             item.rendered = '';
             item.node.nodeValue = item.rendered;
             const pe = item.node.parentElement;
-            if (pe && pe !== el && (pe.tagName === 'SUP' || pe.tagName === 'SUB' || pe.tagName === 'BR')) {
+            if (pe && pe !== el && /^(SPAN|STRONG|B|EM|SMALL|MARK|FONT|SUP|SUB|BR)$/.test(pe.tagName || '') &&
+                !pe.querySelector?.('img,svg,input,button,a,select,textarea') &&
+                !(pe.textContent || '').trim()) {
               if (pe.style) pe.style.display = 'none';
-              pe.setAttribute?.(`${CSS_PREFIX}hidden-child`, '1');
+              pe.setAttribute?.(`data-${CSS_PREFIX}hidden-child`, '1');
             }
           }
         }
@@ -5787,7 +6003,7 @@
           const brs = el.querySelectorAll('br');
           for (const br of brs) {
             if (br.style) br.style.display = 'none';
-            br.setAttribute?.(`${CSS_PREFIX}hidden-child`, '1');
+            br.setAttribute?.(`data-${CSS_PREFIX}hidden-child`, '1');
           }
         }
       } else if (!el.children || el.children.length === 0) {
@@ -6042,7 +6258,11 @@
 
     _toCompactCurrency(text) {
       if (!text || typeof text !== 'string') return text;
-      return text.replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥');
+      return text
+        .replace(/\s*иен[аы]?(?![\p{L}\d])/giu, ' ¥')
+        .replace(/\(\s*(?:включая налог[аи]?|с уч[её]том налог[ао]в?)\s*\)/giu, '(с нал.)')
+        .replace(/(?<![\p{L}\d])Бесплатная доставка(?![\p{L}\d])/gu, 'Дост. 0 ¥')
+        .replace(/(?<![\p{L}\d])бесплатная доставка(?![\p{L}\d])/gu, 'дост. 0 ¥');
     },
 
     _setFit(el, fit, fitControl = null) {
@@ -6718,15 +6938,17 @@
     },
 
     compactTableLabel(el, source) {
-      const cell = el?.closest?.('td,th,dt,[role="rowheader"],[role="columnheader"]');
+      const cell = el?.closest?.('td,th,dt,label,[role="rowheader"],[role="columnheader"]');
       const width = cell?.getBoundingClientRect?.().width;
-      if (!(width > 0 && width <= 125)) return '';
+      const isLabel = cell?.tagName === 'LABEL';
+      if (!(width > 0 && width <= (isLabel ? 65 : 125))) return '';
       const labels = {
         '住所': 'Адрес', '所在地': 'Адрес', '交通': 'Проезд', '築年': 'Год',
         '築年月': 'Постройка', '建築年': 'Год', '階数': 'Этажей',
         '階建': 'Этажей', '構造': 'Каркас', '間取り': 'План', '広さ': 'Площадь',
         '専有面積': 'Площадь', '建物種別': 'Тип дома', '階/階建': 'Этаж / всего',
         '敷金/保証金': 'Залог / гарантия', '礼金/償却': 'Взнос / удержание',
+        '数量': 'Кол-во', 'カラー': 'Цвет', 'サイズ': 'Размер',
       };
       return labels[source.normalize('NFKC').trim()] || '';
     },
@@ -7023,13 +7245,14 @@
           </div>
           <button class="jrt-close" title="Свернуть">&times;</button>
         </div>
-        <div class="jrt-content"><button id="jrt-refine-one">Уточнить один перевод</button>
-          <button id="jrt-forget-one">Забыть один перевод</button>
-          <label>Ключ Azure Translator <input id="jrt-azure-key" type="password" autocomplete="off" spellcheck="false"></label>
-          <button class="jrt-btn" id="jrt-save-azure">Проверить и сохранить</button>
-          <span id="jrt-azure-result" role="status"></span>
+        <div class="jrt-content">
           <div class="jrt-status-bar">
             <span class="jrt-status-text">Инициализация...</span>
+          </div>
+
+          <div class="jrt-grid-btns">
+            <button class="jrt-btn" id="jrt-refine-one">✨ Уточнить фразу</button>
+            <button class="jrt-btn" id="jrt-forget-one">🧹 Забыть фразу</button>
           </div>
 
           <label class="jrt-radio-item">
@@ -7043,13 +7266,22 @@
           </label>
 
           <label class="jrt-radio-item">
-            <input type="checkbox" id="jrt-fast-nmt-toggle" checked />
-            <span>Автоперевод через Azure</span>
-          </label>
-          <label class="jrt-radio-item">
             <input type="checkbox" id="jrt-auto-gemini" checked />
-            <span>Контекстный перевод (Gemini → GroqCloud)</span>
+            <span>Нейроперевод с контекстом (Gemini + GroqCloud)</span>
           </label>
+
+          <details class="jrt-key-box">
+            <summary class="jrt-label" style="cursor:pointer;">Дополнительно: Azure Translator (опционально)</summary>
+            <label class="jrt-radio-item" style="margin-top:6px;">
+              <input type="checkbox" id="jrt-fast-nmt-toggle" />
+              <span>Использовать Azure как черновик</span>
+            </label>
+            <div class="jrt-input-row" style="margin-top:4px;">
+              <input class="jrt-input" id="jrt-azure-key" type="password" placeholder="Ключ Azure (необязательно)" autocomplete="off" spellcheck="false" />
+              <button class="jrt-btn sm" id="jrt-save-azure">OK</button>
+            </div>
+            <span id="jrt-azure-result" role="status" class="jrt-privacy-note"></span>
+          </details>
 
           <p id="jrt-visible-status" role="status" aria-atomic="true"></p>
           <p id="jrt-context-status"></p>
@@ -7606,7 +7838,7 @@
       if (largeToggle) largeToggle.checked = State.settings?.conserveLargePages !== false;
 
       const fastNmtToggle = this._panelEl.querySelector('#jrt-fast-nmt-toggle');
-      if (fastNmtToggle) fastNmtToggle.checked = State.settings?.useFastNmt !== false;
+      if (fastNmtToggle) fastNmtToggle.checked = Boolean(State.settings?.useFastNmt);
 
       const autoGeminiToggle = this._panelEl.querySelector('#jrt-auto-gemini');
       if (autoGeminiToggle && State.settings) autoGeminiToggle.checked = Boolean(State.settings.autoGeminiRefinement);
