@@ -3019,7 +3019,7 @@ async function runSuite() {
         getAttribute: () => null,
         contains: () => false,
       });
-      const bodyEl = { nodeType: 1, tagName: 'BODY', children: [] };
+      const bodyEl = { nodeType: 1, tagName: 'BODY', children: [], matches: () => false };
       let sectionHeight = 665;
       const sectionDiv = mkEl('DIV', 'c-list2',
         () => ({ left: 0, right: 720, top: 100, bottom: 100 + sectionHeight, width: 720, height: sectionHeight }),
@@ -3054,6 +3054,79 @@ async function runSuite() {
       sectionHeight = 689;
       const issue = LayoutSafety.exceedsConstraints(boxes);
       assert.strictEqual(issue, null, `float:left <li> inside block-card <a> with wrapped sibling must NOT trigger layout-fallback (got: ${issue})`);
+    } finally {
+      delete globalThis.__JRT_TEST_LAYOUT;
+      globalThis.window = prevWindow;
+    }
+  });
+
+  await test('T90: (v2.4.3) Floated fixed-height tab bar catches height overhang, bar row-wrap, and active-span vertical overflow; inline breadcrumbs skip siblingGuards', async () => {
+    const prevWindow = globalThis.window;
+    globalThis.__JRT_TEST_LAYOUT = true;
+    try {
+      const styles = new Map();
+      const bodyEl = { nodeType: 1, tagName: 'BODY', children: [], matches: () => false };
+      let tabH = 29, tabW = 97, tabScrollH = 29, tailTop = 168;
+      const mkNode = (tag, getRect, getMetrics = {}) => ({
+        nodeType: 1, tagName: tag, className: '', isConnected: true, style: {}, children: [],
+        getBoundingClientRect: getRect,
+        get clientWidth() { return getMetrics.cw ? getMetrics.cw() : Math.round(getRect().width); },
+        get scrollWidth() { return getMetrics.sw ? getMetrics.sw() : Math.round(getRect().width); },
+        get clientHeight() { return getMetrics.ch ? getMetrics.ch() : Math.round(getRect().height); },
+        get scrollHeight() { return getMetrics.sh ? getMetrics.sh() : Math.round(getRect().height); },
+        matches: sel => sel.split(',').some(s => s.trim().toLowerCase() === tag.toLowerCase()),
+        closest: () => null, querySelector: () => null, hasAttribute: () => false, getAttribute: () => null, contains: () => false,
+      });
+      const bar = mkNode('DIV', () => ({ left: 235, right: 1235, top: 168, bottom: 198, width: 1000, height: 30 }));
+      const wrap1 = mkNode('DIV', () => ({ left: 235, right: 1235, top: 168, bottom: 168, width: 1000, height: 0 }));
+      const wrap2 = mkNode('DIV', () => ({ left: 235, right: 1235, top: 168, bottom: 168, width: 1000, height: 0 }));
+      const activeSpan = mkNode('SPAN', () => ({ left: 311, right: 311 + tabW, top: 168, bottom: 168 + tabH, width: tabW, height: tabH }), { sh: () => tabScrollH });
+      const tailTab = mkNode('A', () => ({ left: 1050, right: 1126, top: tailTop, bottom: tailTop + 29, width: 76, height: 29 }));
+      bar.parentElement = bodyEl; bar.ownerDocument = { body: bodyEl }; bar.children = [wrap1, wrap2];
+      wrap1.parentElement = bar; wrap1.ownerDocument = { body: bodyEl }; wrap1.children = [activeSpan];
+      wrap2.parentElement = bar; wrap2.ownerDocument = { body: bodyEl }; wrap2.children = [tailTab];
+      activeSpan.parentElement = wrap1; activeSpan.ownerDocument = { body: bodyEl };
+      tailTab.parentElement = wrap2; tailTab.ownerDocument = { body: bodyEl };
+
+      const blockVis = { display: 'block', position: 'static', float: 'none', overflowX: 'visible', overflowY: 'visible', lineHeight: '29px', fontSize: '14px', whiteSpace: 'normal' };
+      const floatTab = { display: 'block', position: 'static', float: 'left', overflowX: 'visible', overflowY: 'visible', lineHeight: '29px', fontSize: '14px', whiteSpace: 'normal' };
+      styles.set(bar, blockVis); styles.set(wrap1, blockVis); styles.set(wrap2, blockVis);
+      styles.set(activeSpan, floatTab); styles.set(tailTab, floatTab);
+
+      // Inline breadcrumb links must NOT attach siblingGuards
+      const crumbRow = mkNode('DIV', () => ({ left: 235, right: 1235, top: 145, bottom: 165, width: 1000, height: 20 }));
+      const crumb1 = mkNode('A', () => ({ left: 235, right: 295, top: 145, bottom: 161, width: 60, height: 16 }));
+      const crumb2 = mkNode('A', () => ({ left: 310, right: 410, top: 145, bottom: 161, width: 100, height: 16 }));
+      crumbRow.parentElement = bodyEl; crumbRow.ownerDocument = { body: bodyEl }; crumbRow.children = [crumb1, crumb2];
+      crumb1.parentElement = crumbRow; crumb1.ownerDocument = { body: bodyEl };
+      crumb2.parentElement = crumbRow; crumb2.ownerDocument = { body: bodyEl };
+      const inlineLink = { display: 'inline', position: 'static', float: 'none', overflowX: 'visible', overflowY: 'visible', lineHeight: '16px', fontSize: '12px', whiteSpace: 'normal', backgroundColor: 'transparent', borderLeftWidth: '0px', borderRightWidth: '0px' };
+      styles.set(crumbRow, blockVis); styles.set(crumb1, inlineLink); styles.set(crumb2, inlineLink);
+
+      globalThis.window = { innerWidth: 1470, innerHeight: 871, getComputedStyle: n => styles.get(n) || blockVis };
+
+      const boxes = LayoutSafety.measureConstraints(activeSpan, false, false);
+      assert.strictEqual(boxes.meta.isFloatedFixedH, true, '29px float:left tab must be detected as isFloatedFixedH');
+      assert.ok(boxes.meta.barTailGuard, 'single-row float tab bar must capture barTailGuard');
+
+      // 1. Active <span> wrapping to 2 lines at line-height:29px (scrollHeight=58 > clientHeight=29) must trigger vertical-overflow!
+      tabScrollH = 58;
+      assert.strictEqual(LayoutSafety.exceedsConstraints(boxes), 'SPAN:vertical-overflow');
+      tabScrollH = 29;
+
+      // 2. Floated tab growing from 29px to 32px (+3px overhang) must trigger FLOAT:height-overhang!
+      tabH = 32;
+      assert.strictEqual(LayoutSafety.exceedsConstraints(boxes), 'FLOAT:height-overhang');
+      tabH = 29;
+
+      // 3. Expanding tab width pushing tailTab onto row 2 must trigger BAR:row-wrap!
+      tabW = 211; tailTop = 197;
+      assert.strictEqual(LayoutSafety.exceedsConstraints(boxes), 'BAR:row-wrap');
+
+      // 4. Inline breadcrumb must have isInline=true and zero siblingGuards
+      const crumbBoxes = LayoutSafety.measureConstraints(crumb1, false, false);
+      assert.strictEqual(crumbBoxes.meta.isInline, true);
+      assert.strictEqual(crumbBoxes.meta.siblingGuards.length, 0);
     } finally {
       delete globalThis.__JRT_TEST_LAYOUT;
       globalThis.window = prevWindow;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.4.2
+// @version      2.4.3
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.4.2';
+  const SCRIPT_VERSION = '2.4.3';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -5682,7 +5682,7 @@
           font-size: 0.92em !important;
         }
 
-        /* Progressive Layout Fitting Cascade (v2.1.4 — universal, domain-agnostic) */
+        /* Progressive Layout Fitting Cascade (v2.4.3 — universal, domain-agnostic) */
         [data-jrt-fit~="wrap"],
         [data-jrt-fit~="wrap"] [data-jrt-replacement] {
           white-space: normal !important;
@@ -5690,13 +5690,39 @@
           word-break: normal !important;
           line-height: 1.15 !important;
         }
-        :is(button, a, label, [role="button"], [role="tab"], [role="menuitem"])[data-jrt-fit~="wrap"],
-        [data-jrt-fit-host="1"] {
+        [data-jrt-fit~="no-break"],
+        [data-jrt-fit~="no-break"] [data-jrt-replacement] {
+          white-space: nowrap !important;
+          word-break: keep-all !important;
+        }
+        :is(button, a, label, [role="button"], [role="tab"], [role="menuitem"])[data-jrt-fit~="wrap"]:not([data-jrt-fit~="fixed-h"]),
+        [data-jrt-fit-host="1"]:not([data-jrt-fit~="fixed-h"]) {
           max-width: var(--jrt-fit-max-w, 100%) !important;
           min-width: 0 !important;
           height: auto !important;
           flex-shrink: 1 !important;
           box-sizing: border-box !important;
+        }
+        [data-jrt-fit~="fixed-h"] {
+          height: var(--jrt-orig-h) !important;
+          max-height: var(--jrt-orig-h) !important;
+          max-width: var(--jrt-fit-max-w, 100%) !important;
+          min-width: 0 !important;
+          padding-top: 0 !important;
+          padding-bottom: 0 !important;
+          padding-left: 6px !important;
+          padding-right: 6px !important;
+          display: inline-flex !important;
+          align-items: center !important;
+          justify-content: center !important;
+          text-align: center !important;
+          line-height: 1.05 !important;
+          overflow: hidden !important;
+          box-sizing: border-box !important;
+        }
+        [data-jrt-fit~="fixed-h"][data-jrt-fit~="ellipsis"] {
+          display: block !important;
+          line-height: var(--jrt-orig-h) !important;
         }
         [data-jrt-fit-host="1"] {
           white-space: normal !important;
@@ -5964,10 +5990,12 @@
       el.removeAttribute('data-jrt-flow-small');
       el.removeAttribute('data-jrt-fit');
       el.style?.removeProperty?.('--jrt-fit-max-w');
+      el.style?.removeProperty?.('--jrt-orig-h');
       const fitCtrl = this._fitControls.get(el);
       if (fitCtrl && fitCtrl !== el) {
         fitCtrl.removeAttribute?.('data-jrt-fit-host');
         fitCtrl.style?.removeProperty?.('--jrt-fit-max-w');
+        fitCtrl.style?.removeProperty?.('--jrt-orig-h');
       }
       this._fitControls.delete(el);
       el.removeAttribute(`data-${CSS_PREFIX}justify-reset`);
@@ -6479,28 +6507,64 @@
       if (constraint) {
         const fitControl = this._getFitControl(el);
         if (fitControl && fitControl !== el) this._fitControls.set(el, fitControl);
-        const maxWVal = boxes.meta?.maxSlotWidth > 0 ? Math.max(36, Math.floor(boxes.meta.maxSlotWidth)) + 'px' : null;
+        const isFloatedFixedH = Boolean(boxes.meta?.isFloatedFixedH);
+        const isInlineEl = Boolean(boxes.meta?.isInline);
+        const origHVal = (isFloatedFixedH && boxes.meta?.origHeight > 0) ? Math.round(boxes.meta.origHeight) + 'px' : null;
+        if (origHVal) {
+          el.style?.setProperty?.('--jrt-orig-h', origHVal);
+          if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-orig-h', origHVal);
+        }
+        const effectiveMaxW = (constraint === 'BAR:row-wrap' && boxes.meta?.origWidth > 0)
+          ? Math.max(44, Math.floor(boxes.meta.origWidth + 8))
+          : boxes.meta?.maxSlotWidth;
+        const maxWVal = effectiveMaxW > 0 ? Math.max(36, Math.floor(effectiveMaxW)) + 'px' : null;
         if (maxWVal) {
           el.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
           if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
         }
         const compactText = this._toCompactCurrency(segment.translation);
         const hasCurrencyCompact = compactText !== segment.translation;
+        const isSingleWord = !/\s/.test((hasCurrencyCompact ? compactText : segment.translation).trim());
+        const fx = isFloatedFixedH ? 'fixed-h ' : '';
         const attempts = [];
-        if (hasCurrencyCompact) {
-          attempts.push({ name: 'compact-yen', fit: 'wrap', text: compactText, allowWrapGrowth: true });
+        if (isFloatedFixedH) {
+          // Floated fixed-height tabs: NEVER allow height growth; prefer unbroken shrink-1/2 for single words, then 2 centered lines inside fixed-h
+          if (isSingleWord) {
+            attempts.push(
+              { name: 'shrink-1', fit: 'fixed-h no-break shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
+              { name: 'shrink-2', fit: 'fixed-h no-break shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false }
+            );
+          }
+          attempts.push(
+            { name: 'wrap', fit: 'fixed-h wrap', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
+            { name: 'shrink-1', fit: 'fixed-h wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
+            { name: 'shrink-2', fit: 'fixed-h wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
+            { name: 'ellipsis', fit: 'fixed-h shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false }
+          );
         } else {
-          attempts.push({ name: 'wrap', fit: 'wrap', text: null, allowWrapGrowth: true });
-        }
-        attempts.push(
-          { name: 'shrink-1', fit: 'wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true },
-          { name: 'shrink-2', fit: 'wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true }
-        );
-        if (!el.matches?.('input,select,textarea') && (segment.translation.length > 24 || !navigation)) {
-          attempts.push({ name: 'clamp-2', fit: 'wrap shrink-2 clamp-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true });
-        }
-        if (fitControl) {
-          attempts.push({ name: 'ellipsis', fit: 'shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false });
+          if (isSingleWord && !hasCurrencyCompact) {
+            // Try shrinking a single word cleanly BEFORE breaking it mid-word
+            attempts.push(
+              { name: 'shrink-1', fit: 'no-break shrink-1', text: null, allowWrapGrowth: false },
+              { name: 'shrink-2', fit: 'no-break shrink-2', text: null, allowWrapGrowth: false }
+            );
+          }
+          if (hasCurrencyCompact) {
+            attempts.push({ name: 'compact-yen', fit: fx + 'wrap', text: compactText, allowWrapGrowth: true });
+          } else {
+            attempts.push({ name: 'wrap', fit: fx + 'wrap', text: null, allowWrapGrowth: true });
+          }
+          attempts.push(
+            { name: 'shrink-1', fit: fx + 'wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true },
+            { name: 'shrink-2', fit: fx + 'wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true }
+          );
+          // Never apply block-ifying clamp-2 (-webkit-box) or ellipsis (display:block) to pure inline links/breadcrumbs
+          if (!isInlineEl && !el.matches?.('input,select,textarea') && (segment.translation.length > 24 || !navigation)) {
+            attempts.push({ name: 'clamp-2', fit: 'wrap shrink-2 clamp-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: true });
+          }
+          if (!isInlineEl && fitControl) {
+            attempts.push({ name: 'ellipsis', fit: 'shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false });
+          }
         }
 
         let appliedCompactText = false;
@@ -6513,6 +6577,10 @@
             if (hadFlowField) el.setAttribute('data-jrt-flow-field', '1');
             if (hadFlowSmall) el.setAttribute('data-jrt-flow-small', '1');
             if (fitControl && fitControl !== el) this._fitControls.set(el, fitControl);
+            if (origHVal) {
+              el.style?.setProperty?.('--jrt-orig-h', origHVal);
+              if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-orig-h', origHVal);
+            }
             if (maxWVal) {
               el.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
               if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-fit-max-w', maxWVal);
@@ -6524,6 +6592,7 @@
           constraint = LayoutSafety.exceedsConstraints(boxes, {
             allowWrapGrowth: attempt.allowWrapGrowth,
             clamped: attempt.name === 'clamp-2' || attempt.name === 'ellipsis',
+            barClamped: isFloatedFixedH && Boolean(maxWVal),
           });
           if (!constraint) {
             segment.fitStrategy = attempt.name;
@@ -6854,13 +6923,66 @@
       const elOrigRect = el.getBoundingClientRect?.();
       const elOrigLeft = elOrigRect ? (elOrigRect.left ?? (elOrigRect.right - elOrigRect.width)) : 0;
       const elOrigRight = elOrigRect?.right ?? 0;
+      const elOrigTop = elOrigRect?.top ?? 0;
+      const elStyle = window.getComputedStyle(el);
+      const elIsInline = elStyle?.display === 'inline';
+      const elIsFloated = Boolean(elStyle?.float && elStyle.float !== 'none');
+      const elLineHeight = parseFloat(elStyle?.lineHeight) || (parseFloat(elStyle?.fontSize) || 16) * 1.2;
+      const elHasChromeOwn = el.tagName === 'BUTTON' || el.getAttribute?.('role') === 'button' ||
+        Boolean(elStyle?.backgroundColor && elStyle.backgroundColor !== 'rgba(0, 0, 0, 0)' && elStyle.backgroundColor !== 'transparent') ||
+        parseFloat(elStyle?.borderLeftWidth) > 0 || parseFloat(elStyle?.borderRightWidth) > 0;
       const columnAncestors = [];
       let tightestRight = vw;
 
-      // Capture same-row sibling guards (to prevent buttons/labels overlapping prices or adjacent items)
+      // Detect single-row floated fixed-height tab bars (e.g. float:left; height:29px; line-height:29px inside horizontal bar)
+      let isFloatedFixedH = false;
+      let barTailGuard = null;
+      let barTabMaxW = null;
+      if (elIsFloated && elOrigRect && elOrigRect.height >= 20 && elOrigRect.height <= 52) {
+        const lineHeightMatched = Math.abs(elOrigRect.height - elLineHeight) <= 8;
+        let barEl = null;
+        for (let p = el.parentElement, d = 0; p && d < 3 && p !== el.ownerDocument?.body; p = p.parentElement, d++) {
+          const pr = p.getBoundingClientRect?.();
+          if (pr && pr.height > 0 && pr.height <= elOrigRect.height + 12 && pr.width >= elOrigRect.width * 2.5) {
+            barEl = p;
+            break;
+          }
+        }
+        if (lineHeightMatched || barEl) {
+          isFloatedFixedH = true;
+        }
+        if (barEl) {
+          const barRect = barEl.getBoundingClientRect();
+          const barItems = [];
+          const walkBar = (container, depth) => {
+            if (!container || depth > 2) return;
+            for (const ch of Array.from(container.children || [])) {
+              const cs = window.getComputedStyle(ch);
+              const cr = ch.getBoundingClientRect?.();
+              if (cs?.float && cs.float !== 'none' && cr && cr.width > 0 && cr.height > 0) {
+                if (Math.abs(cr.top - elOrigTop) <= 6) barItems.push({ node: ch, rect: cr });
+              } else if (depth < 2 && ch.children?.length) {
+                walkBar(ch, depth + 1);
+              }
+            }
+          };
+          walkBar(barEl, 0);
+          if (barItems.length >= 2) {
+            let tail = barItems[0];
+            for (const bi of barItems) {
+              if (bi.rect.right > tail.rect.right) tail = bi;
+            }
+            barTailGuard = { node: tail.node, origTop: tail.rect.top, origRight: tail.rect.right, barRight: barRect.right, barHeight: barRect.height };
+            const barSlack = Math.max(0, barRect.right - tail.rect.right);
+            barTabMaxW = Math.max(elOrigRect.width, Math.floor(elOrigRect.width + Math.min(44, barSlack * 0.45)));
+          }
+        }
+      }
+
+      // Capture same-row sibling guards (skip for plain unstyled inline text/breadcrumbs, which naturally flow inline)
       const siblingGuards = [];
       let nearestRightSibLeft = null;
-      if (elOrigRect && elOrigRect.width > 0) {
+      if (elOrigRect && elOrigRect.width > 0 && !(elIsInline && !elHasChromeOwn)) {
         let sibParent = el.parentElement;
         for (let sDepth = 0; sibParent && sDepth < 2 && sibParent !== el.ownerDocument?.body; sibParent = sibParent.parentElement, sDepth++) {
           const kids = Array.from(sibParent.children || []);
@@ -6944,7 +7066,7 @@
           const pRect = p && p !== el.ownerDocument?.body ? p.getBoundingClientRect?.() : null;
           if (pRect && pRect.right - rect.right >= 36) freeUnstyledLabel = true;
         }
-        const fixedBudget = positioned || control || (!canWrap && !isInline && ((clips && (node === el || compact)) || narrow || style.whiteSpace === 'nowrap'));
+        const fixedBudget = positioned || control || (node === el && isFloatedFixedH) || (!canWrap && !isInline && ((clips && (node === el || compact)) || narrow || style.whiteSpace === 'nowrap'));
         if (!fixedBudget && !compact && !flowField && !clips && !popup) continue;
         boxes.push({
           node, width: rect.width, height: rect.height, lineHeight, fixedBudget,
@@ -6975,14 +7097,20 @@
         const pillMax = elOrigRect.width < 75
           ? Math.min(slotRoom, Math.max(elOrigRect.width * 1.9, 108))
           : Math.min(slotRoom, Math.max(elOrigRect.width * 1.25, elOrigRect.width + 20));
+        const computedMaxSlot = barTabMaxW !== null ? Math.min(slotRoom, barTabMaxW) : (elHasChrome ? pillMax : slotRoom);
         boxes.meta = {
           origLeft: elOrigLeft,
           origRight: elOrigRight,
           origWidth: elOrigRect.width,
+          origHeight: elOrigRect.height,
+          isInline: elIsInline,
+          isFloatedFixedH,
+          barTailGuard,
+          barTabMaxW,
           tightestRight,
           columnAncestors,
           siblingGuards,
-          maxSlotWidth: elHasChrome ? pillMax : slotRoom,
+          maxSlotWidth: computedMaxSlot,
         };
       }
       return boxes;
@@ -6993,11 +7121,21 @@
       const vh = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
       const allowWrapGrowth = Boolean(options.allowWrapGrowth);
       const clamped = Boolean(options.clamped);
+      const barClamped = Boolean(options.barClamped);
       const targetNode = boxes[0]?.node;
       const meta = boxes.meta;
       if (meta && targetNode) {
         const tRect = targetNode.getBoundingClientRect();
         const tLeft = tRect.left ?? (tRect.right - tRect.width);
+        if (meta.isFloatedFixedH && tRect.height > meta.origHeight + 2) {
+          return 'FLOAT:height-overhang';
+        }
+        if (meta.barTailGuard && !barClamped && tRect.width > meta.origWidth + 6) {
+          const tailRect = meta.barTailGuard.node.getBoundingClientRect?.();
+          if (tailRect && tailRect.top > meta.barTailGuard.origTop + 6) {
+            return 'BAR:row-wrap';
+          }
+        }
         if (meta.origRight <= meta.tightestRight + 2 && tRect.right > meta.tightestRight + 3) {
           return targetNode.tagName + ':container-escape';
         }
@@ -7029,11 +7167,11 @@
         if (isInline && !clips && !control && !box.positioned) continue;
         // Intentional ellipsis / line-clamp by the site itself (or our clamp-2) is not a layout failure
         const isClampedTarget = clamped && node === targetNode && !box.positioned;
-        if (!hasEllipsis && !popupOverflowX && node.clientWidth > 0 && node.scrollWidth - node.clientWidth > overflowX + 3) {
+        if (!hasEllipsis && !isClampedTarget && !popupOverflowX && node.clientWidth > 0 && node.scrollWidth - node.clientWidth > overflowX + 3) {
           return node.tagName + ':horizontal-overflow';
         }
         if (!hasEllipsis && !isClampedTarget && !popupOverflowY &&
-            (clipsY || box.positioned || (node === targetNode && fixedBudget)) &&
+            (clipsY || box.positioned || (node === targetNode && !isInline)) &&
             node.clientHeight > 0 && node.scrollHeight - node.clientHeight > overflowY + 3) {
           return node.tagName + ':vertical-overflow';
         }

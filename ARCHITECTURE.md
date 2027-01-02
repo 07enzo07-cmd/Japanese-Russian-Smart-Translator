@@ -89,3 +89,8 @@ Gemini остаётся первым в цепочке. При блокиров�
 
 - `GEMINI_FALLBACK_POOL` расширен до 9 независимых моделей Google AI Studio (`gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-2.5-flash`, `gemma-4-26b-a4b-it`, `gemma-4-31b-it`, `gemma-3-27b-it`), итого **12 бесплатных пулов** вместе с 3 моделями Groq. `GeminiClient.buildPayload` формирует совместимый запрос для `gemma-*` без `systemInstruction`/`responseSchema`/`thinkingConfig`.
 - `_reserveRefinement` поднял внутренние лимиты (Groq `950`, Gemini `1400`, Gemma `14000` запр./сутки) и откатывает `dayCalls`/`dayTokens` при любых ошибках `429`/`503`/`404`; `qwen/` ограничен `≤ 6` эл. и `max_tokens ≤ 420`; при отказе всех провайдеров панель переводится в явный статус `paused`.
+
+### Версия 2.4.3 (Универсальная защита `float`-панелей вкладок, `no-break` и `inline`-хлебных крошек)
+
+- `LayoutSafety.measureConstraints` определяет однострочные `float`-вкладки фиксированной высоты (`isFloatedFixedH`, `barTailGuard`), а `exceedsConstraints` ловит `FLOAT:height-overhang`, `BAR:row-wrap` и `vertical-overflow` на целевом не-inline `<span>`. CSS `[data-jrt-fit~="fixed-h"]` фиксирует `--jrt-orig-h` с вертикальным центрированием (`inline-flex`, `padding-inline: 6px`), не допуская «лавины float-съезжания».
+- `Renderer._verifyAndFit` пробует `no-break shrink-1/2` до `wrap` на одиночных словах и запрещает `clamp-2`/`ellipsis` на чистых `inline`-элементах (горизонтальные хлебные крошки).
