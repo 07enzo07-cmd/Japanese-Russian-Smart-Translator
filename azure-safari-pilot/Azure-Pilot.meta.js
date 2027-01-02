@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator — Azure Pilot
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.4.3
-// @description  v2.4.3 JP-RU — Быстрый параллельный нейропереводчик JP → RU для Safari (Groq LPU + Gemini/Gemma 12-модельный пул, без Azure и без ломки вёрстки)
+// @version      2.4.4
+// @description  v2.4.4 JP-RU — Быстрый параллельный нейропереводчик JP → RU для Safari (Groq LPU + Gemini/Gemma 12-модельный пул, без Azure и без ломки вёрстки)
 // @match        *://*/*
 // @run-at       document-start
 // @inject-into  content

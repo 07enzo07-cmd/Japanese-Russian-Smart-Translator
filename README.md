@@ -1,8 +1,8 @@
-# JP-RU — Japanese → Russian Smart Translator (`v2.4.3`)
+# JP-RU — Japanese → Russian Smart Translator (`v2.4.4`)
 
 Быстрый, адаптивный к вёрстке и контекстный переводчик японских сайтов (JP → RU) для **Safari (macOS и iOS/iPhone)** через расширение **Userscripts** (а также Tampermonkey / Violentmonkey). Работает на любых японских доменах (`@match *://*/*`) полностью **бесплатно, без привязки банковских карт, без обязательного Azure и без доменных костылей**.
 
-## Как устроен перевод (`v2.4.3`)
+## Как устроен перевод (`v2.4.4`)
 
 1. **Мгновенный локальный слой (0 мс, 0 API):** универсальный словарь (навигация, e-commerce, аренда, цены, даты, японские эры, маршруты, дни недели) + двухтировый междоменный кэш в памяти Userscripts (`dynamic` 30 дн. и `template` 90 дн.).
 2. **Параллельный двухпоточный чистый нейроперевод (`Dual-Lane Pure-Neural Groq + Gemini/Gemma`, 12 пулов квот):**
@@ -31,12 +31,12 @@
 ## Проверка и документация
 
 ```bash
-node tests/run_tests.js      # 90/90 регрессионных тестов (ядро, вёрстка, LLM, DOM, RemoteUpdater)
+node tests/run_tests.js      # 91/91 регрессионных тестов (ядро, вёрстка, LLM, DOM, RemoteUpdater)
 node tests/azure_pilot.cjs   # Тесты Dual-Lane Pure-Neural, 6-модельной ротации, контекстных пакетов и паритета модулей
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — актуальная архитектура и модули
-- [CHANGELOG.md](CHANGELOG.md) — полная история изменений (`1.0.0` → `2.4.3`)
+- [CHANGELOG.md](CHANGELOG.md) — полная история изменений (`1.0.0` → `2.4.4`)
 - [DECISIONS.md](DECISIONS.md) — технические решения и компромиссы
 - [PROGRESS.md](PROGRESS.md) — статус проверок и этапов
 - [QUALITY-BENCHMARK.md](QUALITY-BENCHMARK.md) — эталонный корпус и протокол приёмки качества

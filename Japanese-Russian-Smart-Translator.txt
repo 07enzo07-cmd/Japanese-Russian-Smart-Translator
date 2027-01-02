@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Japanese Russian Smart Translator
 // @namespace    personal.ja-ru-smart-translator
-// @version      2.4.3
+// @version      2.4.4
 // @description  Ultra-fast, layout-perfect Japanese (JP) to Russian (RU) translator for any website in Safari (iOS & macOS) with Gemini + Groq LPU support
 // @match        *://*/*
 // @run-at       document-start
@@ -39,7 +39,7 @@
     window.__jaRuSmartTranslatorV1 = true;
   }
 
-  const SCRIPT_VERSION = '2.4.3';
+  const SCRIPT_VERSION = '2.4.4';
   const PROMPT_VERSION = 'v10';
   const GLOSSARY_VERSION = 'v10';
   const STORAGE_PREFIX = 'jrt_';
@@ -871,6 +871,38 @@
       this.elementToId = new WeakMap();
     },
 
+    /**
+     * Detects live numeric/notification badge children (e.g., `<span>メール管理<div class="badge">2</div></span>`)
+     * inside a short UI label so we preserve the live badge intact instead of gluing its number onto the label
+     * or hiding it (which causes React/SPA re-render loops and header layout jitter).
+     */
+    _isNumericBadgeChild(node, root) {
+      if (!node || node === root || node.nodeType !== 1) return false;
+      if (node.children && node.children.length > 0) return false;
+      const txt = (node.textContent || '').trim();
+      if (!txt || txt.length > 6 || !/^[+]?\d{1,3}\+?$|^\(\d{1,3}\+?\)$/.test(txt)) return false;
+      if (!root || !root.childNodes) return false;
+      let directText = '';
+      let sawNode = false;
+      let textAfter = '';
+      for (const cn of root.childNodes) {
+        if (cn === node) { sawNode = true; continue; }
+        if (cn.nodeType === 3) {
+          const v = (cn.nodeValue || '').trim();
+          if (v) {
+            directText += v;
+            if (sawNode) textAfter += v;
+          }
+        }
+      }
+      if (!directText || directText.length > 18) return false;
+      if (!/[\u3040-\u30FF\uFF66-\uFF9F\u4E00-\u9FFF]/.test(directText)) return false;
+      // Do not treat inline numeric parts of prices, dates, durations or measurements as notification badges
+      if (/[円万億㎡畳坪]/.test(directText)) return false;
+      if (/^[円万億件分時間㎡畳坪階%％個点日月年歳]/.test(textAfter)) return false;
+      return true;
+    },
+
     extractText(el, ignoreOrigAttr = false) {
       if (!el) return '';
       if (!ignoreOrigAttr && this._extractCache?.has(el)) {
@@ -932,6 +964,7 @@
             const t = node.tagName.toUpperCase();
             if (isCell && node.matches?.(controlSelector)) return 2;
             if (node !== el && node.hasAttribute?.(`data-${CSS_PREFIX}id`)) return 2;
+            if (SegmentCollector._isNumericBadgeChild(node, el)) return 2;
             if (node.hidden || node.getAttribute('aria-hidden') === 'true') return 2;
             if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
               const style = window.getComputedStyle(node);
@@ -1517,6 +1550,26 @@
                 staleIds.push(id);
               }
             }
+          } else if (displayMode !== 'original' &&
+              seg.renderMode === 'layout-fallback' &&
+              seg.state === 'translated') {
+            // React/SPA hydrated & reused a DOM node that previously hit layout-fallback for different text (e.g. 会員登録 -> メール管理)
+            const liveText = this.extractText(seg.element, true);
+            if (liveText && liveText !== seg.sourceText && LanguageDetector.isJapaneseText(liveText, pageIsJapanese)) {
+              LayoutSafety.restoreFallback(seg.element);
+              seg.element.removeAttribute?.(`data-${CSS_PREFIX}state`);
+              seg.renderMode = null;
+              seg.fitStrategy = 'none';
+              seg.layoutIssue = null;
+              seg.state = 'discovered';
+              seg.sourceText = liveText;
+              seg.autoRefined = false;
+              seg.refinementRetry = null;
+              seg.translation = null;
+              seg.resolvedVia = null;
+              seg.retries = 0;
+              staleIds.push(id);
+            }
           }
           continue;
         }
@@ -1849,7 +1902,14 @@
                 const pe = added.parentElement;
                 const origHost = pe.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) ? pe : pe.closest?.(`[data-${CSS_PREFIX}orig-text]`);
                 const fbHost = pe.hasAttribute?.(`data-${CSS_PREFIX}layout-fallback`) ? pe : pe.closest?.(`[data-${CSS_PREFIX}layout-fallback]`);
-                if (fbHost || pe.closest?.(SegmentCollector.OWN_SELECTOR)) {
+                if (pe.closest?.(SegmentCollector.OWN_SELECTOR)) {
+                  continue;
+                }
+                if (fbHost) {
+                  const fbId = fbHost.getAttribute?.(`data-${CSS_PREFIX}id`);
+                  const fbSeg = fbId ? SegmentCollector.segments.get(fbId) : null;
+                  if (!fbSeg || SegmentCollector.extractText(fbHost, true) === fbSeg.sourceText) continue;
+                  this._pendingDirtyRoots.add(fbHost);
                   continue;
                 }
                 if (origHost) {
@@ -1891,7 +1951,14 @@
               if (SegmentCollector.observeLiveChange(parent, mutation.oldValue, mutation.target.nodeValue)) continue;
               const origHost = parent.hasAttribute?.(`data-${CSS_PREFIX}orig-text`) ? parent : parent.closest?.(`[data-${CSS_PREFIX}orig-text]`);
               const fbHost = parent.hasAttribute?.(`data-${CSS_PREFIX}layout-fallback`) ? parent : parent.closest?.(`[data-${CSS_PREFIX}layout-fallback]`);
-              if (fbHost || parent.closest?.(SegmentCollector.OWN_SELECTOR)) {
+              if (parent.closest?.(SegmentCollector.OWN_SELECTOR)) {
+                continue;
+              }
+              if (fbHost) {
+                const fbId = fbHost.getAttribute?.(`data-${CSS_PREFIX}id`);
+                const fbSeg = fbId ? SegmentCollector.segments.get(fbId) : null;
+                if (!fbSeg || SegmentCollector.extractText(fbHost, true) === fbSeg.sourceText) continue;
+                this._pendingDirtyRoots.add(fbHost);
                 continue;
               }
               if (origHost) {
@@ -1911,7 +1978,7 @@
             this._pendingDirtyRoots.clear();
             this._scheduleScan(180);
           } else {
-            this._scheduleTargetedScan(180);
+            this._scheduleTargetedScan(this._pendingDirtyRoots.size <= 8 ? 60 : 180);
           }
         }
       });
@@ -2181,6 +2248,10 @@
       ['会員登録',       'Регистрация'],
       ['新規会員登録',   'Регистрация'],
       ['マイページ',     'Кабинет'],
+      ['メール管理',     'Сообщения'],
+      ['初めての方へ',   'Новичкам'],
+      ['都道府県選択',   'Регион'],
+      ['通知設定',       'Уведомления'],
       ['カート',         'Корзина'],
       ['お気に入り',     'Избранное'],
       ['お気に入りに追加', 'В избранное'],
@@ -5728,6 +5799,19 @@
           white-space: normal !important;
           overflow: hidden !important;
         }
+        [data-jrt-fit-fixed-h="1"] {
+          height: var(--jrt-orig-h) !important;
+          max-height: var(--jrt-orig-h) !important;
+          padding-top: 0 !important;
+          padding-bottom: 0 !important;
+          line-height: 1.08 !important;
+          box-sizing: border-box !important;
+        }
+        [data-jrt-fit-host="1"][data-jrt-fit-badge="1"],
+        [data-jrt-fit-fixed-h="1"][data-jrt-fit-badge="1"],
+        [data-jrt-fit~="fixed-h"][data-jrt-fit-badge="1"] {
+          overflow: visible !important;
+        }
         [data-jrt-fit~="shrink-1"],
         [data-jrt-fit~="shrink-1"] [data-jrt-replacement] {
           font-size: max(10px, 0.85em) !important;
@@ -5989,11 +6073,15 @@
       el.removeAttribute('data-jrt-compact-nav');
       el.removeAttribute('data-jrt-flow-small');
       el.removeAttribute('data-jrt-fit');
+      el.removeAttribute('data-jrt-fit-fixed-h');
+      el.removeAttribute('data-jrt-fit-badge');
       el.style?.removeProperty?.('--jrt-fit-max-w');
       el.style?.removeProperty?.('--jrt-orig-h');
       const fitCtrl = this._fitControls.get(el);
       if (fitCtrl && fitCtrl !== el) {
         fitCtrl.removeAttribute?.('data-jrt-fit-host');
+        fitCtrl.removeAttribute?.('data-jrt-fit-fixed-h');
+        fitCtrl.removeAttribute?.('data-jrt-fit-badge');
         fitCtrl.style?.removeProperty?.('--jrt-fit-max-w');
         fitCtrl.style?.removeProperty?.('--jrt-orig-h');
       }
@@ -6039,10 +6127,13 @@
         }
       }
 
-      // Replace all non-empty text nodes EXCEPT standalone decorative arrow/icon spans (`>`, `›`, `→`, `▸`, emoji icons)
+      // Replace all non-empty text nodes EXCEPT standalone decorative arrow/icon spans and live numeric notification badges
       const replaceableNodes = saved.filter(item => {
         const t = (item.orig || '').trim();
         if (!t || /^[\uE000-\uF8FF]+$/u.test(t)) return false;
+        if (item.node.parentElement !== el && SegmentCollector._isNumericBadgeChild(item.node.parentElement, el)) {
+          return false;
+        }
         const isDecorativeArrowOrIcon = (item.node.parentElement !== el) &&
           (/^([>›»→▸▹▶▼▾⌄+＋×•]|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}])+$/u.test(t) || t === '&gt;');
         return !isDecorativeArrowOrIcon;
@@ -6508,11 +6599,22 @@
         const fitControl = this._getFitControl(el);
         if (fitControl && fitControl !== el) this._fitControls.set(el, fitControl);
         const isFloatedFixedH = Boolean(boxes.meta?.isFloatedFixedH);
+        const isCompactFixedH = Boolean(boxes.meta?.isCompactFixedH);
+        const hasNumericBadge = Boolean(boxes.meta?.hasNumericBadge);
         const isInlineEl = Boolean(boxes.meta?.isInline);
-        const origHVal = (isFloatedFixedH && boxes.meta?.origHeight > 0) ? Math.round(boxes.meta.origHeight) + 'px' : null;
-        if (origHVal) {
+        const origHVal = (isCompactFixedH && boxes.meta?.origHeight > 0) ? Math.round(boxes.meta.origHeight) + 'px' : null;
+        const fitCtrlOrigHVal = (isCompactFixedH && boxes.meta?.fitControlOrigHeight > 0) ? Math.round(boxes.meta.fitControlOrigHeight) + 'px' : origHVal;
+        if (origHVal && (!fitControl || fitControl === el)) {
           el.style?.setProperty?.('--jrt-orig-h', origHVal);
-          if (fitControl && fitControl !== el) fitControl.style?.setProperty?.('--jrt-orig-h', origHVal);
+          if (!isFloatedFixedH) el.setAttribute?.('data-jrt-fit-fixed-h', '1');
+        }
+        if (fitControl && fitControl !== el && fitCtrlOrigHVal) {
+          fitControl.style?.setProperty?.('--jrt-orig-h', fitCtrlOrigHVal);
+          fitControl.setAttribute?.('data-jrt-fit-fixed-h', '1');
+        }
+        if (hasNumericBadge) {
+          el.setAttribute?.('data-jrt-fit-badge', '1');
+          if (fitControl && fitControl !== el) fitControl.setAttribute?.('data-jrt-fit-badge', '1');
         }
         const effectiveMaxW = (constraint === 'BAR:row-wrap' && boxes.meta?.origWidth > 0)
           ? Math.max(44, Math.floor(boxes.meta.origWidth + 8))
@@ -6527,20 +6629,22 @@
         const isSingleWord = !/\s/.test((hasCurrencyCompact ? compactText : segment.translation).trim());
         const fx = isFloatedFixedH ? 'fixed-h ' : '';
         const attempts = [];
-        if (isFloatedFixedH) {
-          // Floated fixed-height tabs: NEVER allow height growth; prefer unbroken shrink-1/2 for single words, then 2 centered lines inside fixed-h
-          if (isSingleWord) {
+        if (isCompactFixedH) {
+          // Floated fixed-height tabs & compact top-bar controls: NEVER grow vertically and shove page layout down
+          if (isSingleWord || hasNumericBadge) {
             attempts.push(
-              { name: 'shrink-1', fit: 'fixed-h no-break shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
-              { name: 'shrink-2', fit: 'fixed-h no-break shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false }
+              { name: 'shrink-1', fit: fx + 'no-break shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
+              { name: 'shrink-2', fit: fx + 'no-break shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false }
             );
           }
           attempts.push(
-            { name: 'wrap', fit: 'fixed-h wrap', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
-            { name: 'shrink-1', fit: 'fixed-h wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
-            { name: 'shrink-2', fit: 'fixed-h wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
-            { name: 'ellipsis', fit: 'fixed-h shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false }
+            { name: 'wrap', fit: fx + 'wrap', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
+            { name: 'shrink-1', fit: fx + 'wrap shrink-1', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false },
+            { name: 'shrink-2', fit: fx + 'wrap shrink-2', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false }
           );
+          if (!hasNumericBadge) {
+            attempts.push({ name: 'ellipsis', fit: fx + 'shrink-2 ellipsis', text: hasCurrencyCompact ? compactText : null, allowWrapGrowth: false });
+          }
         } else {
           if (isSingleWord && !hasCurrencyCompact) {
             // Try shrinking a single word cleanly BEFORE breaking it mid-word
@@ -6979,6 +7083,21 @@
         }
       }
 
+      // Detect compact top-bar / header controls (even on SPA sites without semantic <header> tags) so they never jump vertically and shove page content down
+      const elDocTop = elOrigRect ? (elOrigRect.top + (window.scrollY || 0)) : 9999;
+      const fitCtrlNode = el.matches?.('a,button,[role="button"],[role="tab"],[role="menuitem"]')
+        ? el
+        : el.closest?.('a,button,[role="button"],[role="tab"],[role="menuitem"]');
+      const fitCtrlRect = (fitCtrlNode && fitCtrlNode !== el) ? fitCtrlNode.getBoundingClientRect?.() : null;
+      const hasNumericBadge = Boolean(el.children?.length && Array.from(el.children).some(c => SegmentCollector._isNumericBadgeChild(c, el)));
+      const isTopBarControl = Boolean(
+        !isFloatedFixedH && elOrigRect && elOrigRect.height >= 14 && elOrigRect.height <= 46 &&
+        fitCtrlNode && (!elIsInline || fitCtrlNode !== el) &&
+        (navigation || (elDocTop >= -5 && elDocTop < 145)) &&
+        (!fitCtrlRect || (fitCtrlRect.height >= 14 && fitCtrlRect.height <= 48))
+      );
+      const isCompactFixedH = isFloatedFixedH || isTopBarControl;
+
       // Capture same-row sibling guards (skip for plain unstyled inline text/breadcrumbs, which naturally flow inline)
       const siblingGuards = [];
       let nearestRightSibLeft = null;
@@ -7105,6 +7224,10 @@
           origHeight: elOrigRect.height,
           isInline: elIsInline,
           isFloatedFixedH,
+          isCompactFixedH,
+          hasNumericBadge,
+          fitControlNode: fitCtrlNode && fitCtrlNode !== el ? fitCtrlNode : null,
+          fitControlOrigHeight: fitCtrlRect ? fitCtrlRect.height : 0,
           barTailGuard,
           barTabMaxW,
           tightestRight,
@@ -7129,6 +7252,14 @@
         const tLeft = tRect.left ?? (tRect.right - tRect.width);
         if (meta.isFloatedFixedH && tRect.height > meta.origHeight + 2) {
           return 'FLOAT:height-overhang';
+        }
+        if (meta.isCompactFixedH && !meta.isFloatedFixedH) {
+          if (meta.fitControlNode && meta.fitControlOrigHeight > 0) {
+            const fcr = meta.fitControlNode.getBoundingClientRect?.();
+            if (fcr && fcr.height > meta.fitControlOrigHeight + 3) return 'HEADER:height-jump';
+          } else if (tRect.height > meta.origHeight + 3) {
+            return 'HEADER:height-jump';
+          }
         }
         if (meta.barTailGuard && !barClamped && tRect.width > meta.origWidth + 6) {
           const tailRect = meta.barTailGuard.node.getBoundingClientRect?.();

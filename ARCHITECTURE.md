@@ -94,3 +94,8 @@ Gemini остаётся первым в цепочке. При блокиров�
 
 - `LayoutSafety.measureConstraints` определяет однострочные `float`-вкладки фиксированной высоты (`isFloatedFixedH`, `barTailGuard`), а `exceedsConstraints` ловит `FLOAT:height-overhang`, `BAR:row-wrap` и `vertical-overflow` на целевом не-inline `<span>`. CSS `[data-jrt-fit~="fixed-h"]` фиксирует `--jrt-orig-h` с вертикальным центрированием (`inline-flex`, `padding-inline: 6px`), не допуская «лавины float-съезжания».
 - `Renderer._verifyAndFit` пробует `no-break shrink-1/2` до `wrap` на одиночных словах и запрещает `clamp-2`/`ellipsis` на чистых `inline`-элементах (горизонтальные хлебные крошки).
+
+### Версия 2.4.4 (Сохранение живых бейджей уведомлений и анти-скачок шапки на SPA/React)
+
+- `SegmentCollector._isNumericBadgeChild` исключает живые счётчики (`<div>2</div>`, `<span>99+</span>`) из `extractText` и `_renderReplace` (не затрагивая цены/время/даты), устраняя промахи кэша и конфликты с гидратацией React/Next.js.
+- `LayoutSafety.measureConstraints` выявляет компактные контролы шапки (`isTopBarControl`, `top < 145 px`), фиксирует высоту через `data-jrt-fit-fixed-h="1"` (и `HEADER:height-jump`), сохраняя `overflow: visible` для элементов с бейджем (`data-jrt-fit-badge="1"`), а `VisibilityScheduler` обрабатывает микро-мутации (`≤ 8` узлов) за `60 мс`.

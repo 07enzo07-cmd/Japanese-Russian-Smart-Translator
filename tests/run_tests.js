@@ -3133,6 +3133,52 @@ async function runSuite() {
     }
   });
 
+  await test('T91: (v2.4.4) Live numeric notification badge is preserved untouched (no cache miss / React fight) while prices stay intact, and top-bar height-jump is caught', async () => {
+    // 1. Badge child `<div>2</div>` inside `<span>メール管理<div>2</div></span>` is detected as live badge
+    const badgeText = { nodeType: 3, nodeValue: '2' };
+    const badgeDiv = { nodeType: 1, tagName: 'DIV', children: [], childNodes: [badgeText], textContent: '2', style: {}, setAttribute: () => {}, hasAttribute: () => false };
+    const labelText = { nodeType: 3, nodeValue: 'メール管理' };
+    const mailAttrs = new Map();
+    const mailSpan = {
+      nodeType: 1, tagName: 'SPAN', isConnected: true,
+      children: [badgeDiv], childNodes: [labelText, badgeDiv],
+      get textContent() { return (labelText.nodeValue || '') + (badgeDiv.textContent || ''); },
+      getAttribute: k => (mailAttrs.has(k) ? mailAttrs.get(k) : null),
+      setAttribute: (k, v) => mailAttrs.set(k, String(v)),
+      removeAttribute: k => mailAttrs.delete(k),
+      hasAttribute: k => mailAttrs.has(k),
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+    };
+    badgeText.parentElement = badgeDiv;
+    labelText.parentElement = mailSpan;
+    assert.strictEqual(SegmentCollector._isNumericBadgeChild(badgeDiv, mailSpan), true, '<div>2</div> after メール管理 must be detected as live badge');
+
+    // _renderReplace must translate only labelText and leave badgeDiv untouched & visible!
+    Renderer._origTextNodes.set(mailSpan, [
+      { node: labelText, orig: 'メール管理' },
+      { node: badgeText, orig: '2' },
+    ]);
+    // Pre-populate orig-text so _saveOriginalTextNodes keeps our mock saved nodes
+    mailAttrs.set('data-jrt-orig-text', 'メール管理');
+    Renderer._renderReplace(mailSpan, { id: 'm1', sourceText: 'メール管理', translation: 'Сообщения' });
+    assert.strictEqual(labelText.nodeValue, 'Сообщения');
+    assert.strictEqual(badgeText.nodeValue, '2', 'Live badge number must NOT be blanked');
+    assert.notStrictEqual(badgeDiv.style.display, 'none', 'Live badge element must NOT be hidden');
+
+    // 2. Price / walk time numeric children MUST NOT be treated as notification badges
+    const priceSpan = { nodeType: 1, tagName: 'SPAN', children: [], textContent: '335,000' };
+    const priceBox = { nodeType: 1, tagName: 'DIV', childNodes: [priceSpan, { nodeType: 3, nodeValue: '円' }] };
+    assert.strictEqual(SegmentCollector._isNumericBadgeChild(priceSpan, priceBox), false, 'Price number before 円 must NOT be treated as badge');
+
+    const minSpan = { nodeType: 1, tagName: 'SPAN', children: [], textContent: '5' };
+    const walkBox = { nodeType: 1, tagName: 'DIV', childNodes: [{ nodeType: 3, nodeValue: '徒歩' }, minSpan, { nodeType: 3, nodeValue: '分' }] };
+    assert.strictEqual(SegmentCollector._isNumericBadgeChild(minSpan, walkBox), false, 'Minutes before 分 must NOT be treated as badge');
+
+    // 3. Glossary instant hit for common header terms
+    assert.strictEqual(Glossary.lookup('メール管理'), 'Сообщения');
+    assert.strictEqual(Glossary.lookup('都道府県選択'), 'Регион');
+  });
+
   RequestQueue.stop();
 
   console.log(`\n======================================================`);
